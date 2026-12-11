@@ -68,3 +68,416 @@ val_loader = DataLoader(dataset["validation"], batch_size=BATCH_SIZE, shuffle=Fa
 test_loader = DataLoader(dataset["test"], batch_size=BATCH_SIZE, shuffle=False, collate_fn=collate_fn)
 
 print (f"Train batches: {len(train_loader)}, Validation batches: {len(val_loader)}, Test batches: {len(test_loader)}")
+
+# %% [markdown]
+# # Part 1: Transformer
+
+# %%
+import math
+import time
+import torch.nn as nn
+
+PAD = tokens_en.pad_token_id
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+# baseline config from the assignment
+config = dict(hidden_size=32, intermediate_size=32 * 4, num_heads=4,
+              num_encoder_layers=3, num_decoder_layers=3, max_len=MAX_LEN, dropout=0.1)
+LR = 1e-3
+EPOCHS = 10
+
+
+class Embedding(nn.Module):
+    """token embedding + learned positional embedding (no dropout here, per the assignment)"""
+    def __init__(self, vocab_size, d, max_len):
+        super().__init__()
+        self.tok = nn.Embedding(vocab_size, d)
+        self.pos = nn.Embedding(max_len, d)
+
+    def forward(self, ids):                                   # ids: (B, n)
+        positions = torch.arange(ids.size(1), device=ids.device)
+        return self.tok(ids) + self.pos(positions)            # (B, n, d), pos broadcasts over B
+
+
+class MultiHeadAttention(nn.Module):
+    def __init__(self, d, num_heads):
+        super().__init__()
+        assert d % num_heads == 0
+        self.h, self.d_k = num_heads, d // num_heads
+        self.q = nn.Linear(d, d)
+        self.k = nn.Linear(d, d)
+        self.v = nn.Linear(d, d)
+        self.o = nn.Linear(d, d)
+
+    def split_heads(self, x):                                 # (B, n, d) -> (B, h, n, d_k)
+        B, n, _ = x.shape
+        return x.view(B, n, self.h, self.d_k).transpose(1, 2)
+
+    def forward(self, query, key_value, mask):
+        # mask: bool, broadcastable to (B, h, n_q, n_k), True = allowed to attend
+        q = self.split_heads(self.q(query))
+        k = self.split_heads(self.k(key_value))
+        v = self.split_heads(self.v(key_value))
+        scores = q @ k.transpose(-2, -1) / math.sqrt(self.d_k)   # (B, h, n_q, n_k)
+        scores = scores.masked_fill(~mask, float("-inf"))
+        weights = scores.softmax(dim=-1)                          # no dropout on attention weights
+        self.attn_weights = weights.detach()                      # kept for plotting
+        out = weights @ v                                         # (B, h, n_q, d_k)
+        B, _, n_q, _ = out.shape
+        out = out.transpose(1, 2).reshape(B, n_q, -1)             # concat heads -> (B, n_q, d)
+        return self.o(out)
+
+
+class FeedForward(nn.Module):
+    def __init__(self, d, d_ff):
+        super().__init__()
+        self.net = nn.Sequential(nn.Linear(d, d_ff), nn.ReLU(), nn.Linear(d_ff, d))
+
+    def forward(self, x):
+        return self.net(x)
+
+
+class EncoderLayer(nn.Module):
+    def __init__(self, d, num_heads, d_ff, dropout, attn_cls=MultiHeadAttention):
+        super().__init__()
+        self.self_attn = attn_cls(d, num_heads)
+        self.ff = FeedForward(d, d_ff)
+        self.norm1 = nn.LayerNorm(d)
+        self.norm2 = nn.LayerNorm(d)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x, src_mask):
+        # post-norm "Add & Norm", as in the paper's figure
+        x = self.norm1(x + self.drop(self.self_attn(x, x, src_mask)))
+        return self.norm2(x + self.drop(self.ff(x)))
+
+
+class DecoderLayer(nn.Module):
+    def __init__(self, d, num_heads, d_ff, dropout, attn_cls=MultiHeadAttention):
+        super().__init__()
+        self.self_attn = attn_cls(d, num_heads)
+        self.cross_attn = attn_cls(d, num_heads)
+        self.ff = FeedForward(d, d_ff)
+        self.norm1 = nn.LayerNorm(d)
+        self.norm2 = nn.LayerNorm(d)
+        self.norm3 = nn.LayerNorm(d)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, y, memory, tgt_mask, src_mask):
+        y = self.norm1(y + self.drop(self.self_attn(y, y, tgt_mask)))           # masked self-attention
+        y = self.norm2(y + self.drop(self.cross_attn(y, memory, src_mask)))     # queries from decoder, keys/values from encoder
+        return self.norm3(y + self.drop(self.ff(y)))
+
+
+class Transformer(nn.Module):
+    def __init__(self, src_vocab_size, tgt_vocab_size, hidden_size, intermediate_size, num_heads,
+                 num_encoder_layers, num_decoder_layers, max_len, dropout, attn_cls=MultiHeadAttention):
+        super().__init__()
+        self.src_emb = Embedding(src_vocab_size, hidden_size, max_len)
+        self.tgt_emb = Embedding(tgt_vocab_size, hidden_size, max_len)
+        self.encoder = nn.ModuleList([EncoderLayer(hidden_size, num_heads, intermediate_size, dropout, attn_cls)
+                                      for _ in range(num_encoder_layers)])
+        self.decoder = nn.ModuleList([DecoderLayer(hidden_size, num_heads, intermediate_size, dropout, attn_cls)
+                                      for _ in range(num_decoder_layers)])
+        self.out = nn.Linear(hidden_size, tgt_vocab_size, bias=False)
+        self.out.weight = self.tgt_emb.tok.weight              # weight tying: same (V_d, d) matrix
+
+    def encode(self, src):                                     # src: (B, S)
+        src_mask = (src != PAD)[:, None, None, :]              # (B, 1, 1, S): hide padded keys
+        x = self.src_emb(src)
+        for layer in self.encoder:
+            x = layer(x, src_mask)
+        return x, src_mask
+
+    def decode(self, tgt_in, memory, src_mask):                # tgt_in: (B, T)
+        T = tgt_in.size(1)
+        causal = torch.tril(torch.ones(T, T, dtype=torch.bool, device=tgt_in.device))  # (T, T)
+        tgt_mask = (tgt_in != PAD)[:, None, None, :] & causal  # (B, 1, T, T): no future, no padding
+        y = self.tgt_emb(tgt_in)
+        for layer in self.decoder:
+            y = layer(y, memory, tgt_mask, src_mask)
+        return self.out(y)                                     # (B, T, V_d) logits
+
+    def forward(self, src, tgt_in):
+        memory, src_mask = self.encode(src)
+        return self.decode(tgt_in, memory, src_mask)
+
+
+# %%
+# sanity checks: output shape, and the causal mask really hides the future
+_m = Transformer(SRC_VOCAB_SIZE, TARGET_VOCAB_SIZE, **config).eval()
+_src, _tgt = collate_fn([dataset["train"][i] for i in range(4)]).values()
+_logits = _m(_src, _tgt)
+assert _logits.shape == (*_tgt.shape, TARGET_VOCAB_SIZE)
+_tgt2 = _tgt.clone()
+_tgt2[:, -1] = 5                                               # change only the last token
+assert torch.allclose(_m(_src, _tgt2)[:, :-1], _logits[:, :-1], atol=1e-6)
+del _m, _src, _tgt, _tgt2, _logits
+
+# %% [markdown]
+# ## Training
+
+# %%
+loss_fn = nn.CrossEntropyLoss(ignore_index=PAD)               # padded target positions don't count
+
+
+def run_epoch(model, loader, optimizer=None):
+    """one pass over loader; trains if an optimizer is given. Returns mean loss per (non-pad) token."""
+    training = optimizer is not None
+    model.train(training)
+    total_loss, total_tokens = 0.0, 0
+    with torch.set_grad_enabled(training):
+        for batch in loader:
+            src, tgt = batch["src"].to(DEVICE), batch["tgt"].to(DEVICE)
+            tgt_in, tgt_out = tgt[:, :-1], tgt[:, 1:]          # teacher forcing: predict the next token
+            logits = model(src, tgt_in)
+            loss = loss_fn(logits.reshape(-1, logits.size(-1)), tgt_out.reshape(-1))
+            if training:
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+            n_tokens = (tgt_out != PAD).sum().item()
+            total_loss += loss.item() * n_tokens
+            total_tokens += n_tokens
+    return total_loss / total_tokens
+
+
+def train(model, epochs=EPOCHS, lr=LR):
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    epoch_times = []
+    for epoch in range(1, epochs + 1):
+        start = time.time()
+        train_loss = run_epoch(model, train_loader, optimizer)
+        epoch_times.append(time.time() - start)               # .item() per batch already syncs the GPU
+        val_loss = run_epoch(model, val_loader)
+        print(f"epoch {epoch:2d} | train loss {train_loss:.3f} | val loss {val_loss:.3f} "
+              f"| val ppl {math.exp(val_loss):.1f} | {epoch_times[-1]:.1f}s")
+    return epoch_times
+
+
+# %%
+torch.manual_seed(SEED)
+transformer = Transformer(SRC_VOCAB_SIZE, TARGET_VOCAB_SIZE, **config).to(DEVICE)
+print(f"parameters: {sum(p.numel() for p in transformer.parameters()):,}")   # tied weight counted once
+transformer_times = train(transformer)
+print(f"total {sum(transformer_times):.1f}s, avg epoch {sum(transformer_times) / len(transformer_times):.1f}s")
+
+# %% [markdown]
+# ## Checkpoints
+
+# %%
+import os
+
+os.makedirs("checkpoints", exist_ok=True)
+
+
+def save_checkpoint(model, path, config):
+    torch.save({"model": model.state_dict(), "config": config}, path)
+
+
+def load_checkpoint(model, path):
+    """loads weights into an already-built model of the same architecture"""
+    model.load_state_dict(torch.load(path, map_location=DEVICE)["model"])
+    return model.eval()
+
+
+save_checkpoint(transformer, "checkpoints/transformer.pt", config)
+
+# %% [markdown]
+# ## Beam search + BLEU
+
+# %%
+import sacrebleu
+
+BOS, EOS = tokens_en.bos_token_id, tokens_en.eos_token_id
+
+
+@torch.no_grad()
+def beam_search(model, src_ids, beam_size=5, max_len=MAX_LEN):
+    """translates one sentence (list of source ids). Returns the best list of target ids."""
+    model.eval()
+    src = torch.tensor([src_ids], device=DEVICE)
+    memory, src_mask = model.encode(src)                     # encode once, reuse every step
+    beams = [([BOS], 0.0)]                                   # (tokens, total log-prob)
+    finished = []
+    for _ in range(max_len - 1):                             # decoder input may not exceed max_len positions
+        k = len(beams)
+        tgt_in = torch.tensor([tokens for tokens, _ in beams], device=DEVICE)       # (k, t): all beams same length
+        logits = model.decode(tgt_in, memory.expand(k, -1, -1), src_mask.expand(k, -1, -1, -1))
+        log_probs = logits[:, -1].log_softmax(dim=-1)        # next-token log-probs, (k, V)
+        scores = torch.tensor([score for _, score in beams], device=DEVICE)[:, None] + log_probs
+        V = log_probs.size(-1)
+        top_scores, top_idx = scores.view(-1).topk(beam_size)  # best k extensions across all beams
+        new_beams = []
+        for score, idx in zip(top_scores.tolist(), top_idx.tolist()):
+            tokens = beams[idx // V][0] + [idx % V]            # idx // V = which beam, idx % V = which token
+            (finished if idx % V == EOS else new_beams).append((tokens, score))
+        beams = new_beams
+        if not beams or len(finished) >= beam_size:
+            break
+    finished += beams                                        # beams that hit max_len without EOS
+    # length normalisation: otherwise short outputs win because every token adds a negative log-prob
+    best_tokens, _ = max(finished, key=lambda b: b[1] / len(b[0]))
+    return best_tokens
+
+
+def detokenize(ids):
+    # the provided tokenizer.json has no decoder, so decode() leaves the "▁" word markers in
+    return tokens_en.decode(ids, skip_special_tokens=True).replace(" ", "").replace("▁", " ").strip()
+
+
+assert detokenize(tokens_en("i m trustworthy .")["input_ids"]) == "i m trustworthy ."
+
+
+def translate(model, sentence, beam_size=5):
+    src_ids = tokens_fr(sentence, truncation=True, max_length=MAX_LEN)["input_ids"]
+    return detokenize(beam_search(model, src_ids, beam_size))
+
+
+def bleu(model, split="test", beam_size=5):
+    hyps = [detokenize(beam_search(model, ex["src"], beam_size)) for ex in dataset[split]]
+    return sacrebleu.corpus_bleu(hyps, [list(dataset[split]["text_en"])]).score
+
+
+# %%
+# beam size 1 must equal greedy decoding: argmax at every step
+_src_ids = dataset["test"][0]["src"]
+_greedy = [BOS]
+with torch.no_grad():
+    _memory, _src_mask = transformer.encode(torch.tensor([_src_ids], device=DEVICE))
+    while _greedy[-1] != EOS and len(_greedy) < MAX_LEN:
+        _logits = transformer.decode(torch.tensor([_greedy], device=DEVICE), _memory, _src_mask)
+        _greedy.append(_logits[0, -1].argmax().item())
+assert beam_search(transformer, _src_ids, beam_size=1) == _greedy
+
+for ex in dataset["test"].select(range(5)):
+    print(f"fr  : {ex['text_fr']}\nref : {ex['text_en']}\nhyp : {translate(transformer, ex['text_fr'])}\n")
+
+transformer_bleu = bleu(transformer)
+print(f"Transformer test BLEU (beam 5): {transformer_bleu:.2f}")
+
+# reloading the checkpoint must give the same BLEU
+_reloaded = load_checkpoint(Transformer(SRC_VOCAB_SIZE, TARGET_VOCAB_SIZE, **config).to(DEVICE),
+                            "checkpoints/transformer.pt")
+assert bleu(_reloaded) == transformer_bleu
+
+# %% [markdown]
+# ## Attention plots
+
+# %%
+import matplotlib.pyplot as plt
+
+
+def plot_cross_attention(model, sentence, layer=-1, beam_size=5):
+    """translates the sentence, then shows every head of one decoder layer's cross-attention"""
+    src_ids = tokens_fr(sentence, truncation=True, max_length=MAX_LEN)["input_ids"]
+    out_ids = beam_search(model, src_ids, beam_size)
+    with torch.no_grad():
+        model(torch.tensor([src_ids], device=DEVICE), torch.tensor([out_ids[:-1]], device=DEVICE))
+    weights = model.decoder[layer].cross_attn.attn_weights[0].cpu()   # (h, T, S)
+    src_tokens = tokens_fr.convert_ids_to_tokens(src_ids)
+    out_tokens = tokens_en.convert_ids_to_tokens(out_ids[1:])         # what each decoder row predicted
+    fig, axes = plt.subplots(1, weights.size(0), figsize=(4 * weights.size(0), 4))
+    for head, ax in enumerate(axes):
+        ax.imshow(weights[head], cmap="viridis")
+        ax.set_xticks(range(len(src_tokens)), src_tokens, rotation=90)
+        ax.set_yticks(range(len(out_tokens)), out_tokens)
+        ax.set_title(f"head {head}")
+    fig.suptitle(f"cross-attention, decoder layer {layer}")
+    plt.tight_layout()
+    plt.show()
+
+
+for ex in dataset["test"].select(range(2)):
+    plot_cross_attention(transformer, ex["text_fr"])
+
+# %% [markdown]
+# ## Hyperparameter experiments
+# Each run changes one setting from the baseline. Runs are compared on **validation** BLEU,
+# so the test set is only used once, for the final model.
+
+# %%
+import pandas as pd
+
+experiments = {
+    "baseline":    {},
+    "hidden 64":   dict(hidden_size=64, intermediate_size=64 * 4),
+    "hidden 128":  dict(hidden_size=128, intermediate_size=128 * 4),
+    "heads 2":     dict(num_heads=2),
+    "heads 8":     dict(num_heads=8),
+    "layers 2+2":  dict(num_encoder_layers=2, num_decoder_layers=2),
+    "layers 4+4":  dict(num_encoder_layers=4, num_decoder_layers=4),
+    "dropout 0.0": dict(dropout=0.0),
+    "dropout 0.3": dict(dropout=0.3),
+    "lr 5e-4":     dict(lr=5e-4),
+    "lr 3e-3":     dict(lr=3e-3),
+    "epochs 20":   dict(epochs=20),
+}
+
+
+def run_experiment(name, changes):
+    changes = dict(changes)
+    lr, epochs = changes.pop("lr", LR), changes.pop("epochs", EPOCHS)   # training settings, not model settings
+    torch.manual_seed(SEED)                                   # same initial weights...
+    train_loader.generator.manual_seed(SEED)                  # ...and same batch order for every run
+    model = Transformer(SRC_VOCAB_SIZE, TARGET_VOCAB_SIZE, **{**config, **changes}).to(DEVICE)
+    print(f"--- {name}")
+    times = train(model, epochs=epochs, lr=lr)
+    return model, dict(name=name, params=sum(p.numel() for p in model.parameters()),
+                       val_loss=round(run_epoch(model, val_loader), 3),
+                       val_bleu=round(bleu(model, "validation"), 2),
+                       avg_epoch_s=round(sum(times) / len(times), 2))
+
+
+results = pd.DataFrame([run_experiment(name, changes)[1] for name, changes in experiments.items()])
+print(results.sort_values("val_bleu", ascending=False).to_string(index=False))
+
+# %% [markdown]
+# Round 2: width (hidden size) was by far the biggest win, and lr / epochs also helped,
+# so combine them on top of hidden 128 and check whether the trend continues at 256.
+
+# %%
+H128 = dict(hidden_size=128, intermediate_size=128 * 4)
+round2 = {
+    "h128 + lr 3e-3":              dict(H128, lr=3e-3),
+    "h128 + 20 epochs":            dict(H128, epochs=20),
+    "h128 + 20 epochs + drop 0.3": dict(H128, epochs=20, dropout=0.3),
+    "hidden 256":                  dict(hidden_size=256, intermediate_size=256 * 4),
+}
+results2 = pd.DataFrame([run_experiment(name, changes)[1] for name, changes in round2.items()])
+print(results2.sort_values("val_bleu", ascending=False).to_string(index=False))
+
+# %% [markdown]
+# ## Final configuration
+# Validation BLEU from the runs above (our machine; small run-to-run noise on GPU):
+#
+# | change from baseline | val BLEU | why |
+# |---|---|---|
+# | baseline (d=32) | 20.7 | too small: val loss still falling at epoch 10 |
+# | hidden 128 | 43.1 | biggest single gain, the baseline is capacity-limited |
+# | hidden 256 | 41.9 | no gain over 128, 3x the parameters |
+# | heads 2 / 8, layers 2+2 / 4+4 | 18.5 to 19.7 | little effect at d=32 |
+# | dropout 0.3 (d=32) | 16.4 | hurts a model that is already underfitting |
+# | lr 5e-4 / 3e-3 (d=32) | 12.9 / 34.0 | 5e-4 is too slow for 10 epochs |
+# | hidden 128 + lr 3e-3 | 1.2 | diverged: post-norm with no warmup is unstable at high lr |
+# | hidden 128 + 20 epochs | 49.2 | overfits: train loss 0.30 vs val loss 2.03 |
+# | **hidden 128 + 20 epochs + dropout 0.3** | **52.6** | dropout fixes the overfitting, chosen |
+#
+# Kept from the baseline: 4 heads, 3+3 layers, lr 1e-3, batch 32, max length 32 (longer than every sentence).
+# Part 2 uses this same configuration so the comparison is fair.
+
+# %%
+FINAL_CHANGES = dict(H128, dropout=0.3)
+FINAL_EPOCHS = 20
+final_config = {**config, **FINAL_CHANGES}
+
+transformer_final, final_row = run_experiment("final", dict(FINAL_CHANGES, epochs=FINAL_EPOCHS))
+save_checkpoint(transformer_final, "checkpoints/transformer_final.pt", final_config)
+print(final_row)
+print(f"final Transformer test BLEU (beam 5): {bleu(transformer_final):.2f}")
+
+for ex in dataset["test"].select(range(5)):
+    print(f"fr  : {ex['text_fr']}\nref : {ex['text_en']}\nhyp : {translate(transformer_final, ex['text_fr'])}\n")
+
+for ex in dataset["test"].select(range(2)):
+    plot_cross_attention(transformer_final, ex["text_fr"])
