@@ -491,9 +491,7 @@ for ex in dataset["test"].select(range(2)):
 
 # %% [markdown]
 # # Part 2: Linear Attention Transformer
-# Reuse Part 1's projections and head splitting. For each query, divide
-# phi(q) @ sum(phi(k) outer v) by phi(q) @ sum(phi(k)) over visible keys.
-# Decoder self-attention needs a different prefix of both sums at each step.
+#
 
 # %%
 class MultiHeadLinearAttention(MultiHeadAttention):
