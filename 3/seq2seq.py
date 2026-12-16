@@ -704,13 +704,11 @@ class LSTMEncoder(nn.Module):
             batch_first=True,
             total_length=src.size(1)
         )
-        # [B, S, 2H]
 
         # 5. Concatenate final forward and backward states
         # hidden shape: [num_layers * 2, B, H]
         # cell shape:   [num_layers * 2, B, H]
 
-        # Take the final layer's forward and backward states
         forward_hidden = hidden[-2]
         backward_hidden = hidden[-1]
 
@@ -726,7 +724,6 @@ class LSTMEncoder(nn.Module):
             dim=1
         )
 
-        # [B, 2H]
 
         return outputs, hidden, cell
 
@@ -743,13 +740,11 @@ encoder = LSTMEncoder(
     pad_idx=tokens_fr.pad_token_id
 ).to(DEVICE)
 
-# Get a sample batch
 batch = next(iter(train_loader))
 
 src = batch["src"].to(DEVICE)
 src_lengths = batch["src_lengths"]
 
-# Forward pass
 outputs, hidden, cell = encoder(src, src_lengths)
 
 print("Source:", src.shape)
@@ -757,7 +752,6 @@ print("Encoder outputs:", outputs.shape)
 print("Hidden state:", hidden.shape)
 print("Cell state:", cell.shape)
 
-# Verify expected dimensions
 B, S = src.shape
 
 assert outputs.shape == (B, S, HIDDEN_SIZE * 2)
