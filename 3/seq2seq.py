@@ -766,3 +766,288 @@ assert cell.shape == (B, HIDDEN_SIZE * 2)
 
 print("Encoder tests passed!")
 
+# %% [markdown]
+# ## Part 3: additive attention + lstm decoder
+# paste these cells after the encoder test cell
+
+# %%
+DECODER_LAYERS = ENCODER_LAYERS          # decoder depth matches the encoder
+
+
+class AdditiveAttention(nn.Module):
+    """bahdanau attention: score = v^T tanh(W_enc * enc + W_dec * dec)"""
+    def __init__(self, enc_dim, dec_dim, attn_dim):
+        super().__init__()
+        self.W_enc = nn.Linear(enc_dim, attn_dim, bias=False)
+        self.W_dec = nn.Linear(dec_dim, attn_dim, bias=False)
+        self.v = nn.Linear(attn_dim, 1, bias=False)
+
+    def forward(self, dec_hidden, enc_out, src_mask):
+        # dec_hidden: (B, h), enc_out: (B, S, 2h), src_mask: (B, S) true = real token
+        # score every source token against the current decoder state
+        scores = self.v(torch.tanh(self.W_enc(enc_out) + self.W_dec(dec_hidden)[:, None, :])).squeeze(-1)  # (B, S)
+        # padded tokens get zero weight
+        scores = scores.masked_fill(~src_mask, float("-inf"))
+        weights = scores.softmax(dim=-1)                                # (B, S)
+        # weighted sum of encoder states
+        context = (weights[:, :, None] * enc_out).sum(dim=1)            # (B, 2h)
+        return context, weights
+
+
+class LSTMDecoder(nn.Module):
+    def __init__(self, vocab_size, embed_size, hidden_size, num_layers, dropout, pad_idx):
+        super().__init__()
+        self.num_layers = num_layers
+        self.emb = nn.Embedding(vocab_size, embed_size, padding_idx=pad_idx)
+        self.attn = AdditiveAttention(2 * hidden_size, hidden_size, hidden_size)
+        # input each step = previous token embedding + context
+        # lstm dropout only works between layers, so turn it off for 1 layer
+        self.lstm = nn.LSTM(embed_size + 2 * hidden_size, hidden_size, num_layers, batch_first=True,
+                            dropout=dropout if num_layers > 1 else 0.0)
+        # project encoder final states (fwd + bwd) to decoder initial states
+        self.init_h = nn.Linear(2 * hidden_size, hidden_size)
+        self.init_c = nn.Linear(2 * hidden_size, hidden_size)
+        # output uses hidden state + context + previous embedding
+        self.out = nn.Linear(hidden_size + 2 * hidden_size + embed_size, vocab_size)
+        self.drop = nn.Dropout(dropout)
+
+    def init_state(self, enc_hidden, enc_cell):
+        # enc_hidden, enc_cell: (B, 2h) from the encoder (last layer, fwd + bwd)
+        h = torch.tanh(self.init_h(enc_hidden))                         # (B, h)
+        c = self.init_c(enc_cell)                                       # (B, h)
+        # same start state for every decoder layer -> (layers, B, h)
+        return h.unsqueeze(0).repeat(self.num_layers, 1, 1), c.unsqueeze(0).repeat(self.num_layers, 1, 1)
+
+    def step(self, prev_token, state, enc_out, src_mask):
+        # one decoding step, prev_token: (B,)
+        emb = self.drop(self.emb(prev_token))                           # (B, d)
+        # attend using the top layer's previous hidden state
+        context, weights = self.attn(state[0][-1], enc_out, src_mask)   # (B, 2h), (B, S)
+        # run the lstm for one step
+        lstm_in = torch.cat([emb, context], dim=-1)[:, None, :]         # (B, 1, d + 2h)
+        output, state = self.lstm(lstm_in, state)
+        output = output[:, 0]                                           # (B, h)
+        # scores over target vocab
+        logits = self.out(self.drop(torch.cat([output, context, emb], dim=-1)))  # (B, V)
+        return logits, state, weights
+
+    def forward(self, tgt_in, state, enc_out, src_mask):
+        # teacher forcing: feed the true previous token at every step
+        all_logits, all_weights = [], []
+        for t in range(tgt_in.size(1)):
+            logits, state, weights = self.step(tgt_in[:, t], state, enc_out, src_mask)
+            all_logits.append(logits)
+            all_weights.append(weights)
+        # (B, T, V) logits, (B, T, S) attention
+        return torch.stack(all_logits, dim=1), torch.stack(all_weights, dim=1)
+
+
+class Seq2Seq(nn.Module):
+    """friend's encoder + our decoder, same call as the transformer: model(src, tgt_in)"""
+    def __init__(self, src_vocab_size, tgt_vocab_size, embed_size, hidden_size, num_layers, dropout):
+        super().__init__()
+        self.encoder = LSTMEncoder(src_vocab_size, embed_size, hidden_size, num_layers, dropout, pad_idx=PAD)
+        self.decoder = LSTMDecoder(tgt_vocab_size, embed_size, hidden_size, num_layers, dropout, pad_idx=PAD)
+
+    def encode(self, src):
+        # lengths come from the mask, so run_epoch doesn't need to pass them
+        src_mask = src != PAD                                           # (B, S)
+        enc_out, hidden, cell = self.encoder(src, src_mask.sum(dim=1))
+        return enc_out, src_mask, self.decoder.init_state(hidden, cell)
+
+    def forward(self, src, tgt_in):
+        enc_out, src_mask, state = self.encode(src)
+        logits, weights = self.decoder(tgt_in, state, enc_out, src_mask)
+        self.attn_weights = weights.detach()                            # kept for plotting
+        return logits
+
+
+rnn_config = dict(embed_size=EMBED_SIZE, hidden_size=HIDDEN_SIZE, num_layers=DECODER_LAYERS, dropout=LSTM_DROPOUT)
+
+# %%
+# sanity check: output shape matches the transformer's
+_m = Seq2Seq(SRC_VOCAB_SIZE, TARGET_VOCAB_SIZE, **rnn_config).to(DEVICE).eval()
+_batch = collate_fn([dataset["train"][i] for i in range(4)])
+_src, _tgt = _batch["src"].to(DEVICE), _batch["tgt"].to(DEVICE)
+assert _m(_src, _tgt).shape == (*_tgt.shape, TARGET_VOCAB_SIZE)
+assert _m.attn_weights.shape == (_tgt.size(0), _tgt.size(1), _src.size(1))
+del _m, _batch, _src, _tgt
+
+# %% [markdown]
+# ## Beam search for the lstm
+# same idea as part 1, but each beam keeps its own (h, c) instead of re-reading the prefix
+
+# %%
+@torch.no_grad()
+def rnn_beam_search(model, src_ids, beam_size=5, max_len=MAX_LEN):
+    model.eval()
+    src = torch.tensor([src_ids], device=DEVICE)
+    enc_out, src_mask, state = model.encode(src)                    # encode once
+    beams = [([BOS], 0.0, state)]                                   # (tokens, log-prob, lstm state)
+    finished = []
+    for _ in range(max_len - 1):
+        k = len(beams)
+        # stack all beams into one batch
+        prev = torch.tensor([tokens[-1] for tokens, _, _ in beams], device=DEVICE)   # (k,)
+        h = torch.cat([s[0] for _, _, s in beams], dim=1)           # (layers, k, h)
+        c = torch.cat([s[1] for _, _, s in beams], dim=1)
+        logits, (h, c), _ = model.decoder.step(prev, (h, c), enc_out.expand(k, -1, -1), src_mask.expand(k, -1))
+        log_probs = logits.log_softmax(dim=-1)                      # (k, V)
+        scores = torch.tensor([score for _, score, _ in beams], device=DEVICE)[:, None] + log_probs
+        V = log_probs.size(-1)
+        # best extensions across all beams
+        top_scores, top_idx = scores.view(-1).topk(beam_size)
+        new_beams = []
+        for score, idx in zip(top_scores.tolist(), top_idx.tolist()):
+            b, token = idx // V, idx % V                            # which beam, which token
+            new_state = (h[:, b:b + 1], c[:, b:b + 1])              # that beam's new state
+            (finished if token == EOS else new_beams).append((beams[b][0] + [token], score, new_state))
+        beams = new_beams
+        if not beams or len(finished) >= beam_size:
+            break
+    finished += beams
+    # length normalisation, same as part 1
+    best_tokens, _, _ = max(finished, key=lambda b: b[1] / len(b[0]))
+    return best_tokens
+
+
+def rnn_translate(model, sentence, beam_size=5):
+    src_ids = tokens_fr(sentence, truncation=True, max_length=MAX_LEN)["input_ids"]
+    return detokenize(rnn_beam_search(model, src_ids, beam_size))
+
+
+def rnn_bleu(model, split="test", beam_size=5):
+    hyps = [detokenize(rnn_beam_search(model, ex["src"], beam_size)) for ex in dataset[split]]
+    return sacrebleu.corpus_bleu(hyps, [list(dataset[split]["text_en"])]).score
+
+
+# %% [markdown]
+# ## Train, save, evaluate
+
+# %%
+torch.manual_seed(SEED)
+train_loader.generator.manual_seed(SEED)
+rnn = Seq2Seq(SRC_VOCAB_SIZE, TARGET_VOCAB_SIZE, **rnn_config).to(DEVICE)
+print(f"parameters: {sum(p.numel() for p in rnn.parameters()):,}")
+rnn_times = train(rnn)                                              # same train / run_epoch as part 1
+print(f"total {sum(rnn_times):.1f}s, avg epoch {sum(rnn_times) / len(rnn_times):.1f}s")
+
+save_checkpoint(rnn, "checkpoints/rnn.pt", rnn_config)
+rnn_test_bleu = rnn_bleu(rnn)
+print(f"LSTM test BLEU (beam 5): {rnn_test_bleu:.2f}")
+
+# reloading must give the same bleu
+_reloaded = load_checkpoint(Seq2Seq(SRC_VOCAB_SIZE, TARGET_VOCAB_SIZE, **rnn_config).to(DEVICE), "checkpoints/rnn.pt")
+assert rnn_bleu(_reloaded) == rnn_test_bleu
+
+for ex in dataset["test"].select(range(5)):
+    print(f"fr  : {ex['text_fr']}\nref : {ex['text_en']}\nhyp : {rnn_translate(rnn, ex['text_fr'])}\n")
+
+# %% [markdown]
+# ## Attention plots
+
+# %%
+import matplotlib.pyplot as plt
+
+def plot_rnn_attention(model, sentence, beam_size=5):
+    # translate, then re-run with the translation to grab the attention weights
+    src_ids = tokens_fr(sentence, truncation=True, max_length=MAX_LEN)["input_ids"]
+    out_ids = rnn_beam_search(model, src_ids, beam_size)
+    with torch.no_grad():
+        model(torch.tensor([src_ids], device=DEVICE), torch.tensor([out_ids[:-1]], device=DEVICE))
+    weights = model.attn_weights[0].cpu()                           # (T, S), one head only
+    plt.figure(figsize=(5, 5))
+    plt.imshow(weights, cmap="viridis")
+    plt.xticks(range(len(src_ids)), tokens_fr.convert_ids_to_tokens(src_ids), rotation=90)
+    plt.yticks(range(len(out_ids) - 1), tokens_en.convert_ids_to_tokens(out_ids[1:]))
+    plt.title("lstm additive attention")
+    plt.tight_layout()
+    plt.show()
+
+
+for ex in dataset["test"].select(range(2)):
+    plot_rnn_attention(rnn, ex["text_fr"])
+
+# %% [markdown]
+# ## LSTM hyperparameter experiments
+# baseline overfits after ~epoch 5 (val loss rises while train loss keeps falling),
+# so try less capacity, more regularisation, and fewer epochs
+
+# %%
+import pandas as pd
+
+def run_rnn_experiment(name, changes):
+    changes = dict(changes)
+    lr, epochs = changes.pop("lr", LR), changes.pop("epochs", EPOCHS)   # training settings
+    torch.manual_seed(SEED)                                             # same init
+    train_loader.generator.manual_seed(SEED)                            # same batch order
+    model = Seq2Seq(SRC_VOCAB_SIZE, TARGET_VOCAB_SIZE, **{**rnn_config, **changes}).to(DEVICE)
+    print(f"--- {name}")
+    times = train(model, epochs=epochs, lr=lr)
+    return model, dict(name=name, params=sum(p.numel() for p in model.parameters()),
+                       val_loss=round(run_epoch(model, val_loader), 3),
+                       val_bleu=round(rnn_bleu(model, "validation"), 2),
+                       total_train_s=sum(times), avg_epoch_s=sum(times) / len(times))
+
+
+rnn_experiments = {
+    "baseline":    {},
+    "epochs 5":    dict(epochs=5),          # stop near the val loss minimum
+    "dropout 0.5": dict(dropout=0.5),       # more regularisation
+    "hidden 256":  dict(hidden_size=256),   # less capacity
+    "embed 128":   dict(embed_size=128),
+    "layers 2":    dict(num_layers=2),      # also turns on lstm dropout between layers
+    "lr 5e-4":     dict(lr=5e-4),
+}
+rnn_results = pd.DataFrame([run_rnn_experiment(n, c)[1] for n, c in rnn_experiments.items()])
+print(rnn_results.sort_values("val_bleu", ascending=False).to_string(index=False))
+
+# %% [markdown]
+# round 2: dropout 0.5 and lr 5e-4 both lowered the best val loss, so try them together
+
+# %%
+_, row = run_rnn_experiment("dropout 0.5 + lr 5e-4", dict(dropout=0.5, lr=5e-4))
+print(row)
+
+# %% [markdown]
+# ## LSTM final configuration
+# Validation BLEU, beam 5. val loss is at the last epoch.
+#
+# | change from baseline | params | val BLEU | why |
+# |---|---|---|---|
+# | baseline (d=256, h=512, 1 layer, drop 0.3) | 16.0M | 57.16 | already near the best; overfits after ~epoch 5 but BLEU holds |
+# | dropout 0.5 | 16.0M | 57.19 | delays overfitting by ~1 epoch, no real BLEU gain |
+# | epochs 5 | 16.0M | 56.87 | same quality at half the training time |
+# | lr 5e-4 | 16.0M | 56.33 | lowest val loss (1.176) but learns too slowly for 10 epochs |
+# | layers 2 | 24.4M | 56.10 | 50% more params, 40% slower, no gain on 8.7k sentences |
+# | embed 128 | 14.0M | 55.01 | less capacity hurts |
+# | hidden 256 | 7.5M | 54.48 | less capacity hurts most |
+# | **dropout 0.5 + lr 5e-4** | 16.0M | **57.68** | lowest val loss (1.166), smallest train/val gap, same cost, chosen |
+#
+# Rising val loss with stable BLEU means the model becomes overconfident on single tokens,
+# while its top beam-search choices stay correct.
+
+# %%
+FINAL_RNN_CHANGES = dict(dropout=0.5)
+FINAL_RNN_LR = 5e-4
+rnn_final_config = {**rnn_config, **FINAL_RNN_CHANGES}
+
+# retrain the chosen config with the same seeds
+rnn_final, rnn_final_row = run_rnn_experiment("final lstm", dict(FINAL_RNN_CHANGES, lr=FINAL_RNN_LR))
+save_checkpoint(rnn_final, "checkpoints/rnn_final.pt", rnn_final_config)
+print(rnn_final_row)
+
+# test set used only once, for the final model
+rnn_final_bleu = rnn_bleu(rnn_final)
+print(f"final LSTM test BLEU (beam 5): {rnn_final_bleu:.2f}")
+
+# reloading must give the same bleu
+_reloaded = load_checkpoint(Seq2Seq(SRC_VOCAB_SIZE, TARGET_VOCAB_SIZE, **rnn_final_config).to(DEVICE),
+                            "checkpoints/rnn_final.pt")
+assert rnn_bleu(_reloaded) == rnn_final_bleu
+
+for ex in dataset["test"].select(range(5)):
+    print(f"fr  : {ex['text_fr']}\nref : {ex['text_en']}\nhyp : {rnn_translate(rnn_final, ex['text_fr'])}\n")
+
+for ex in dataset["test"].select(range(2)):
+    plot_rnn_attention(rnn_final, ex["text_fr"])
