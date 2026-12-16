@@ -7,7 +7,7 @@
 #       extension: .py
 #       format_name: percent
 #       format_version: '1.3'
-#       jupytext_version: 1.19.6
+#       jupytext_version: 1.18.1
 #   kernelspec:
 #     display_name: nlp
 #     language: python
@@ -56,9 +56,25 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 
 def collate_fn(batch):
-    src = pad_sequence([torch.tensor(x["src"]) for x in batch], batch_first=True, padding_value=tokens_fr.pad_token_id)
-    tgt = pad_sequence([torch.tensor(x["tgt"]) for x in batch], batch_first=True, padding_value=tokens_en.pad_token_id)
-    return {"src": src, "tgt": tgt}
+    src = pad_sequence(
+        [torch.tensor(x["src"]) for x in batch],
+        batch_first=True,
+        padding_value=tokens_fr.pad_token_id
+    )
+
+    tgt = pad_sequence(
+        [torch.tensor(x["tgt"]) for x in batch],
+        batch_first=True,
+        padding_value=tokens_en.pad_token_id
+    )
+
+    src_lengths = (src != tokens_fr.pad_token_id).sum(dim=1)
+
+    return {
+        "src": src,
+        "tgt": tgt,
+        "src_lengths": src_lengths
+    }
 
 from torch.utils.data import DataLoader
 
@@ -206,13 +222,14 @@ class Transformer(nn.Module):
 # %%
 # sanity checks: output shape, and the causal mask really hides the future
 _m = Transformer(SRC_VOCAB_SIZE, TARGET_VOCAB_SIZE, **config).eval()
-_src, _tgt = collate_fn([dataset["train"][i] for i in range(4)]).values()
+_batch = collate_fn([dataset["train"][i] for i in range(4)])
+_src, _tgt = _batch["src"], _batch["tgt"]
 _logits = _m(_src, _tgt)
 assert _logits.shape == (*_tgt.shape, TARGET_VOCAB_SIZE)
 _tgt2 = _tgt.clone()
 _tgt2[:, -1] = 5                                               # change only the last token
 assert torch.allclose(_m(_src, _tgt2)[:, :-1], _logits[:, :-1], atol=1e-6)
-del _m, _src, _tgt, _tgt2, _logits
+del _m, _batch, _src, _tgt, _tgt2, _logits
 
 # %% [markdown]
 # ## Training
@@ -604,3 +621,148 @@ for ex in dataset["test"].select(range(5)):
 
 for ex in dataset["test"].select(range(2)):
     plot_cross_attention(linear_reloaded, ex["text_fr"])
+
+# %% [markdown]
+# # Part 3: RNN-Based Seq2Seq
+
+# %%
+from torch.nn.utils.rnn import (
+    pack_padded_sequence,
+    pad_packed_sequence
+)
+
+EMBED_SIZE = 256
+HIDDEN_SIZE = 512
+ENCODER_LAYERS = 1
+LSTM_DROPOUT = 0.3
+
+
+# %%
+
+class LSTMEncoder(nn.Module):
+    def __init__(
+        self,
+        src_vocab_size,
+        embed_size,
+        hidden_size,
+        num_layers=1,
+        dropout=0.3,
+        pad_idx=0
+    ):
+        super().__init__()
+
+        self.hidden_size = hidden_size
+        self.num_layers = num_layers
+
+        # Convert French token IDs into embeddings
+        self.embedding = nn.Embedding(
+            src_vocab_size,
+            embed_size,
+            padding_idx=pad_idx
+        )
+
+        # Bidirectional LSTM
+        self.lstm = nn.LSTM(
+            input_size=embed_size,
+            hidden_size=hidden_size,
+            num_layers=num_layers,
+            batch_first=True,
+            bidirectional=True,
+            dropout=dropout if num_layers > 1 else 0.0
+        )
+
+    def forward(self, src, src_lengths):
+        """
+        Args:
+            src:         [B, S] source token IDs
+            src_lengths: [B] actual source sentence lengths
+
+        Returns:
+            outputs: [B, S, 2H]
+            hidden:  [B, 2H] (final forward + backward states)
+            cell:    [B, 2H] (final forward + backward states)
+        """
+
+        # 1. Embedding
+        embedded = self.embedding(src)
+        # [B, S, E]
+
+        # 2. Pack sequences to ignore padding
+        packed = pack_padded_sequence(
+            embedded,
+            src_lengths.cpu(),
+            batch_first=True,
+            enforce_sorted=False
+        )
+
+        # 3. Bidirectional LSTM
+        packed_outputs, (hidden, cell) = self.lstm(packed)
+
+        # 4. Restore outputs to the original padded sequence length
+        outputs, _ = pad_packed_sequence(
+            packed_outputs,
+            batch_first=True,
+            total_length=src.size(1)
+        )
+        # [B, S, 2H]
+
+        # 5. Concatenate final forward and backward states
+        # hidden shape: [num_layers * 2, B, H]
+        # cell shape:   [num_layers * 2, B, H]
+
+        # Take the final layer's forward and backward states
+        forward_hidden = hidden[-2]
+        backward_hidden = hidden[-1]
+
+        forward_cell = cell[-2]
+        backward_cell = cell[-1]
+
+        hidden = torch.cat(
+            (forward_hidden, backward_hidden),
+            dim=1
+        )
+        cell = torch.cat(
+            (forward_cell, backward_cell),
+            dim=1
+        )
+
+        # [B, 2H]
+
+        return outputs, hidden, cell
+
+
+
+# %%
+
+encoder = LSTMEncoder(
+    src_vocab_size=SRC_VOCAB_SIZE,
+    embed_size=EMBED_SIZE,
+    hidden_size=HIDDEN_SIZE,
+    num_layers=ENCODER_LAYERS,
+    dropout=LSTM_DROPOUT,
+    pad_idx=tokens_fr.pad_token_id
+).to(DEVICE)
+
+# Get a sample batch
+batch = next(iter(train_loader))
+
+src = batch["src"].to(DEVICE)
+src_lengths = batch["src_lengths"]
+
+# Forward pass
+outputs, hidden, cell = encoder(src, src_lengths)
+
+print("Source:", src.shape)
+print("Encoder outputs:", outputs.shape)
+print("Hidden state:", hidden.shape)
+print("Cell state:", cell.shape)
+
+# Verify expected dimensions
+B, S = src.shape
+
+assert outputs.shape == (B, S, HIDDEN_SIZE * 2)
+assert hidden.shape == (B, HIDDEN_SIZE * 2)
+assert cell.shape == (B, HIDDEN_SIZE * 2)
+
+print("Encoder tests passed!")
+
