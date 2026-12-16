@@ -7,7 +7,7 @@
 #       extension: .py
 #       format_name: percent
 #       format_version: '1.3'
-#       jupytext_version: 1.18.1
+#       jupytext_version: 1.19.6
 #   kernelspec:
 #     display_name: nlp
 #     language: python
@@ -1051,3 +1051,57 @@ for ex in dataset["test"].select(range(5)):
 
 for ex in dataset["test"].select(range(2)):
     plot_rnn_attention(rnn_final, ex["text_fr"])
+
+# %% [markdown]
+# # Live demo
+# Loads the saved checkpoints (with the config stored inside them), so no training cell has to run first.
+
+# %%
+import re
+import unicodedata
+
+
+def normalize_fr(sentence):
+    """match the corpus format: lowercase, no accents, no apostrophes, punctuation split off"""
+    s = unicodedata.normalize("NFD", sentence.lower())
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")   # drop the accent marks
+    s = re.sub(r"['’]", " ", s)                                        # j'en -> j en
+    s = re.sub(r"([.!?,])", r" \1 ", s)                                # suis. -> suis .
+    return " ".join(s.split())
+
+
+assert normalize_fr("J'en suis contente.") == "j en suis contente ."
+assert normalize_fr("Vous êtes si gentils!") == "vous etes si gentils !"
+
+
+def load_saved(model_cls, path, **extra):
+    cfg = torch.load(path, map_location=DEVICE)["config"]
+    return load_checkpoint(model_cls(SRC_VOCAB_SIZE, TARGET_VOCAB_SIZE, **cfg, **extra).to(DEVICE), path)
+
+
+# name -> (model, translate function, attention plot function)
+demo_models = {
+    "Transformer": (load_saved(Transformer, "checkpoints/transformer_final.pt"),
+                    translate, plot_cross_attention),
+    "Linear Transformer": (load_saved(Transformer, "checkpoints/linear_transformer.pt",
+                                      attn_cls=MultiHeadLinearAttention),
+                           translate, plot_cross_attention),
+}
+if os.path.exists("checkpoints/rnn_final.pt"):
+    demo_models["LSTM"] = (load_saved(Seq2Seq, "checkpoints/rnn_final.pt"), rnn_translate, plot_rnn_attention)
+else:
+    print("checkpoints/rnn_final.pt not found: run the LSTM final-configuration cell once to create it")
+
+
+def demo(sentence, beam_size=5, plot=False):
+    sentence = normalize_fr(sentence)
+    print(f"fr (normalized): {sentence}")
+    for name, (model, translate_fn, plot_fn) in demo_models.items():
+        print(f"{name:>20}: {translate_fn(model, sentence, beam_size)}")
+        if plot:
+            plot_fn(model, sentence, beam_size=beam_size)
+
+
+# %%
+demo("Je suis très fatigué.")
+demo("Elle est plus grande que moi!", plot=True)
