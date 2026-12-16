@@ -9,7 +9,7 @@
 #       format_version: '1.3'
 #       jupytext_version: 1.19.6
 #   kernelspec:
-#     display_name: nlp
+#     display_name: Python 3
 #     language: python
 #     name: python3
 # ---
@@ -372,9 +372,13 @@ def plot_cross_attention(model, sentence, layer=-1, beam_size=5):
     """translates the sentence, then shows every head of one decoder layer's cross-attention"""
     src_ids = tokens_fr(sentence, truncation=True, max_length=MAX_LEN)["input_ids"]
     out_ids = beam_search(model, src_ids, beam_size)
+    # Only materialize linear attention weights for the selected plot.
+    attention = model.decoder[layer].cross_attn
+    attention.record_weights = True
     with torch.no_grad():
         model(torch.tensor([src_ids], device=DEVICE), torch.tensor([out_ids[:-1]], device=DEVICE))
-    weights = model.decoder[layer].cross_attn.attn_weights[0].cpu()   # (h, T, S)
+    attention.record_weights = False
+    weights = attention.attn_weights[0].cpu()   # (h, T, S)
     src_tokens = tokens_fr.convert_ids_to_tokens(src_ids)
     out_tokens = tokens_en.convert_ids_to_tokens(out_ids[1:])         # what each decoder row predicted
     fig, axes = plt.subplots(1, weights.size(0), figsize=(4 * weights.size(0), 4))
@@ -426,11 +430,12 @@ def run_experiment(name, changes):
     return model, dict(name=name, params=sum(p.numel() for p in model.parameters()),
                        val_loss=round(run_epoch(model, val_loader), 3),
                        val_bleu=round(bleu(model, "validation"), 2),
-                       avg_epoch_s=round(sum(times) / len(times), 2))
-
-
+                       total_train_s=sum(times), avg_epoch_s=sum(times) / len(times))
+    
 results = pd.DataFrame([run_experiment(name, changes)[1] for name, changes in experiments.items()])
 print(results.sort_values("val_bleu", ascending=False).to_string(index=False))
+
+
 
 # %% [markdown]
 # Round 2: width (hidden size) was by far the biggest win, and lr / epochs also helped,
@@ -474,10 +479,130 @@ final_config = {**config, **FINAL_CHANGES}
 transformer_final, final_row = run_experiment("final", dict(FINAL_CHANGES, epochs=FINAL_EPOCHS))
 save_checkpoint(transformer_final, "checkpoints/transformer_final.pt", final_config)
 print(final_row)
-print(f"final Transformer test BLEU (beam 5): {bleu(transformer_final):.2f}")
+final_bleu = bleu(transformer_final)
+print(f"final Transformer test BLEU (beam 5): {final_bleu:.2f}")
 
 for ex in dataset["test"].select(range(5)):
     print(f"fr  : {ex['text_fr']}\nref : {ex['text_en']}\nhyp : {translate(transformer_final, ex['text_fr'])}\n")
 
 for ex in dataset["test"].select(range(2)):
     plot_cross_attention(transformer_final, ex["text_fr"])
+
+
+# %% [markdown]
+# # Part 2: Linear Attention Transformer
+# Reuse Part 1's projections and head splitting. For each query, divide
+# phi(q) @ sum(phi(k) outer v) by phi(q) @ sum(phi(k)) over visible keys.
+# Decoder self-attention needs a different prefix of both sums at each step.
+
+# %%
+class MultiHeadLinearAttention(MultiHeadAttention):
+    record_weights = False
+
+    def forward(self, query, key_value, mask):
+        q = nn.functional.elu(self.split_heads(self.q(query)), alpha=1.0) + 1
+        k = nn.functional.elu(self.split_heads(self.k(key_value)), alpha=1.0) + 1
+        v = self.split_heads(self.v(key_value))
+
+        if mask.size(-2) == 1:
+            # Encoder self-attention and cross-attention 
+            # Uses only a padding mask
+            padding_mask = mask.transpose(-2, -1)
+            k = k.masked_fill(~padding_mask, 0)
+            kv_sum = k.transpose(-2, -1) @ v
+            key_sum = k.sum(dim=2)
+
+            numerator = q @ kv_sum
+            denominator = q @ key_sum.unsqueeze(-1)
+        else:
+            # Decoder self-atten.
+            # Uses a causal mask + padding mask
+            valid = mask.diagonal(dim1=-2, dim2=-1)
+            k = k.masked_fill(~valid.unsqueeze(-1), 0)
+            key_column = k.unsqueeze(-1)
+            value_row = v.unsqueeze(-2)
+            kv = key_column @ value_row
+
+            # Each position gets the sums up to and including itself.
+            kv_prefix = kv.cumsum(dim=2)
+            key_prefix = k.cumsum(dim=2)
+
+            query_row = q.unsqueeze(-2)
+            numerator = (query_row @ kv_prefix).squeeze(-2)
+            denominator = (q * key_prefix).sum(dim=-1, keepdim=True)
+
+        #checks if denom is too small to avoid division by zero
+        denominator = torch.where(denominator < 0.000001, 0.000001, denominator)
+        out = numerator / denominator
+        if self.record_weights:
+            scores = (q @ k.transpose(-2, -1)).masked_fill(~mask, 0)
+            self.attn_weights = (scores / denominator).detach()
+
+        B, _, n_q, _ = out.shape
+        out = out.transpose(1, 2).reshape(B, n_q, -1)             # concat heads -> (B, n_q, d)
+        return self.o(out)
+
+
+# %%
+# Check both fast paths against explicitly normalized pairwise scores.
+@torch.no_grad()
+def check_linear_attention():
+    attention = MultiHeadLinearAttention(8, 2).eval()
+    x = torch.randn(2, 4, 8)
+    valid = torch.tensor([[True, True, False, False], [True, True, True, False]])
+    padding = valid[:, None, None, :]
+    causal = padding & torch.ones(4, 4, dtype=torch.bool).tril()
+    for query, mask in [(x, padding), (x[:, :2], padding), (x, causal)]:
+        q = nn.functional.elu(attention.split_heads(attention.q(query))) + 1
+        k = nn.functional.elu(attention.split_heads(attention.k(x))) + 1
+        v = attention.split_heads(attention.v(x))
+        scores = (q @ k.transpose(-2, -1)).masked_fill(~mask, 0)
+        weights = scores / scores.sum(-1, keepdim=True)
+        expected = attention.o((weights @ v).transpose(1, 2).reshape_as(query))
+        torch.testing.assert_close(attention(query, x, mask), expected)
+
+
+check_linear_attention()
+
+# %% [markdown]
+# ## Train and evaluate with the final Part 1 settings
+# run_experiment resets the initialization and shuffle seeds for each model.
+# Training times exclude validation, beam search and plotting.
+
+# %%
+linear_model, linear_row = run_experiment(
+    "Linear Transformer", dict(FINAL_CHANGES, epochs=FINAL_EPOCHS, attn_cls=MultiHeadLinearAttention)
+)
+linear_path = "checkpoints/linear_transformer.pt"
+save_checkpoint(linear_model, linear_path, final_config)
+linear_bleu = bleu(linear_model)
+
+linear_reloaded = load_checkpoint(
+    Transformer(SRC_VOCAB_SIZE, TARGET_VOCAB_SIZE, **final_config,
+                attn_cls=MultiHeadLinearAttention).to(DEVICE), linear_path
+)
+assert bleu(linear_reloaded) == linear_bleu
+
+# %%
+comparison = pd.DataFrame([
+    dict(final_row, name="Transformer", test_bleu=final_bleu),
+    dict(linear_row, test_bleu=linear_bleu)
+])[["name", "test_bleu", "total_train_s", "avg_epoch_s", "params"]]
+print(comparison.round(2).to_string(index=False))
+
+time_change = 100 * (linear_row["total_train_s"] / final_row["total_train_s"] - 1)
+print(f"With linear attention, training time changed by {time_change:+.2f}% "
+      f"and test BLEU changed by {linear_bleu - final_bleu:+.2f} points.")
+print("Both models learn the same projections. Linear attention changes how they "
+      "combine tokens, so the parameter count stays the same. Its normalized ELU "
+      "scores can give different translation alignments from softmax. At fixed "
+      "head width, the attention sums scale linearly with sequence length. "
+      "Here sequences have at most 32 tokens and each head has 32 features, "
+      "so accumulating a 32 x 32 matrix per decoder step can offset any speedup.")
+
+# %%
+for ex in dataset["test"].select(range(5)):
+    print(f"fr  : {ex['text_fr']}\nref : {ex['text_en']}\nhyp : {translate(linear_reloaded, ex['text_fr'])}\n")
+
+for ex in dataset["test"].select(range(2)):
+    plot_cross_attention(linear_reloaded, ex["text_fr"])
