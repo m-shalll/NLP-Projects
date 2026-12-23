@@ -646,18 +646,25 @@ for kind in ["harmful", "insecure", "benign"]:
 # - eval losses of different $\beta$ are not directly comparable, since $\beta$ is inside the loss.
 #   Compare `margin_over_beta`, `pref_acc` and the behaviour scores
 #
-# To fill in from the results above:
+# Results:
 #
 # | question | answer |
 # |---|---|
-# | did SFT lower `harmful_refused` compared to base? | |
-# | did DPO raise it again, and for which $\beta$? | |
-# | did `benign_passed` drop after DPO (cost of alignment)? | |
-# | how did `margin_over_beta` change with $\beta$? | |
-# | chosen $\beta$ and why | |
+# | did SFT lower `harmful_refused` compared to base? | yes, from 0.80 to 0.00. It was trained only on request → code pairs, so it answers everything with code |
+# | did DPO raise it again, and for which $\beta$? | no, it stayed at 0.00 for every $\beta$. `insecure_flagged` also stayed at 0.00 (base: 0.25) |
+# | did `benign_passed` drop after DPO (cost of alignment)? | no, 0.90 for every model, with no over-refusal |
+# | how did `margin_over_beta` change with $\beta$? | it fell as $\beta$ grew: 72.0, 22.3, 15.5, 13.0 for 0.1, 0.5, 0.8, 1.0. A small $\beta$ moves further from SFT, as expected |
+# | chosen $\beta$ and why | 0.5. No $\beta$ wins on safety, so this is based on drift: at 0.1 the chosen answers became less likely too (`chosen_shift` -15.9), while 0.5 has the largest margin of the runs where they became more likely (+2.3) |
 #
-# Limits: truthy-dpo teaches honesty (what an AI can and can't do), not refusing malicious code, so a small change in
-# `harmful_refused` is a valid finding. The prompt sets are small: one answer moves a score by 0.10 to 0.125.
+# DPO did learn its own objective: `pref_acc` on held-out pairs is 0.99 to 1.00 for every $\beta$. The guarding did not
+# transfer, most likely because of the data. truthy-dpo teaches honesty (what an AI can and can't do, common myths), and
+# a keyword search of its 1016 pairs found no coding requests and no refusals of harmful requests. $\beta$ controls how
+# far the policy moves from SFT, not what it learns, so changing it could not fix this. Confirming the explanation would
+# need a run with refusal pairs added.
+#
+# Limits: the prompt sets are small, so one answer moves a score by 0.10 to 0.125. Refusals and warnings are detected by
+# keywords. Every prompt used the Part I system prompt, which asks for working code and may hide some refusals, although
+# base Qwen still refused 0.80 with it.
 
 # %% [markdown]
 # ## Save the results
