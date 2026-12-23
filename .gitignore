@@ -2,3 +2,15 @@
 .vscode/*
 cache*
 models/
+
+# lab 4 training output
+wandb/
+/4/part1_checkpoints/
+/4/part1_results/
+/4/part2_export/
+/4/part2_quick/
+# keep only the result tables and plots
+/4/part2_results/**
+!/4/part2_results/**/
+!/4/part2_results/**/*.csv
+!/4/part2_results/**/*.png

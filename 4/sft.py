@@ -9,14 +9,14 @@
 #       format_version: '1.3'
 #       jupytext_version: 1.19.6
 #   kernelspec:
-#     display_name: Python 3
+#     display_name: nlp
 #     language: python
 #     name: python3
 # ---
 
 # %% [markdown]
 # # Lab 4 · Part I — Teaching Qwen to write Python
-# Convert with `python -m jupytext --to notebook lab4.py`.
+# Convert with `python -m jupytext --to notebook sft.py`.
 # In a fresh Colab T4 runtime, run the cells in order. Sign in to W&B when
 # prompted. Download the final ZIP before ending the session.
 # For a local CUDA environment, install the packages listed below with pip.
@@ -26,8 +26,8 @@ import subprocess
 import sys
 
 packages = [
-    "transformers==4.56.2", "trl==0.23.1", "datasets==4.1.1",
-    "peft==0.17.1", "accelerate==1.10.1", "bitsandbytes==0.47.0",
+    "transformers==5.24.1", "trl==1.20.0", "datasets==5.1.0",
+    "peft==0.22.0", "accelerate==1.16.0", "bitsandbytes>=0.46.1",
     "wandb>=0.21,<1",
 ]
 in_colab = "google.colab" in sys.modules
@@ -55,7 +55,9 @@ from peft import LoraConfig
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig, set_seed
 from trl import SFTConfig, SFTTrainer
 
-MODEL = "Qwen/Qwen2-1.5B-Instruct"
+MODEL = "models/Qwen2-1.5B-Instruct"     # local copy, relative to this folder
+if not Path(MODEL).is_dir():
+    MODEL = "Qwen/Qwen2-1.5B-Instruct"
 DATA = "flytech/python-codes-25k"
 SEED = 42
 COUNT = 2500
@@ -91,7 +93,7 @@ def prepare_examples(rows, count):
             continue
         prompt = make_prompt(request)
         completion = [{"role": "assistant", "content": answer}]
-        tokens = tokenizer.apply_chat_template(prompt + completion, tokenize=True)
+        tokens = tokenizer.apply_chat_template(prompt + completion, return_dict=False)
         if len(tokens) > MAX_LENGTH:
             continue
         seen.add((request, answer))
@@ -144,7 +146,7 @@ args = SFTConfig(
     max_length=MAX_LENGTH,
     completion_only_loss=True,
     lr_scheduler_type="linear",
-    warmup_ratio=0.03,
+    warmup_steps=0.03,                    # below 1 means a fraction of all steps
     fp16=True,
     bf16=False,
     gradient_checkpointing=True,
@@ -163,26 +165,6 @@ trainer = SFTTrainer(
 trainer.model.print_trainable_parameters()
 
 # %% [markdown]
-# ## Keep the assistant header out of the loss
-# This TRL version builds the prompt without the `<|im_start|>assistant` header,
-# so the header would be scored as part of the answer. Mask it as well.
-
-# %%
-example_prompt = train_data[0]["prompt"]
-header_length = (len(tokenizer.apply_chat_template(example_prompt, add_generation_prompt=True))
-                 - len(tokenizer.apply_chat_template(example_prompt)))
-
-
-def mask_header(row):
-    mask = list(row["completion_mask"])
-    start = mask.index(1)
-    mask[start:start + header_length] = [0] * header_length
-    return {"completion_mask": mask}
-
-
-trainer.train_dataset = trainer.train_dataset.map(mask_header)
-
-# %% [markdown]
 # ## Check exactly what gets scored
 # The trainer uses -100 to exclude tokens from loss. The first printout
 # includes the request. The second should start with the example answer.
@@ -199,11 +181,11 @@ assert torch.equal(ids[scored], labels[scored])
 
 # Check the boundary against Qwen's own rendering for every training pair.
 for pair, encoded in zip(train_data, trainer.train_dataset, strict=True):
-    prefix = tokenizer.apply_chat_template(pair["prompt"], add_generation_prompt=True)
+    prefix = tokenizer.apply_chat_template(pair["prompt"], add_generation_prompt=True, return_dict=False)
     boundary = len(prefix)
-    mask = encoded["completion_mask"]
-    assert encoded["input_ids"][:boundary] == prefix
-    assert not any(mask[:boundary]) and len(mask) > boundary and all(mask[boundary:])
+    input_ids, labels = encoded["input_ids"], encoded["labels"]
+    assert input_ids[:boundary] == prefix and len(input_ids) > boundary
+    assert labels == [-100] * boundary + input_ids[boundary:]
 print(f"Verified answer-only masks for {len(train_data)} examples.")
 
 # %% [markdown]
@@ -219,7 +201,7 @@ question = "Write a Python function unique_in_order(items) that removes duplicat
 def generate_answer(request):
     trainer.model.eval()
     prompt_ids = tokenizer.apply_chat_template(
-        make_prompt(request), add_generation_prompt=True, return_tensors="pt"
+        make_prompt(request), add_generation_prompt=True, return_tensors="pt", return_dict=False
     ).to(trainer.model.device)
     output = trainer.model.generate(
         input_ids=prompt_ids, attention_mask=torch.ones_like(prompt_ids),
@@ -305,6 +287,11 @@ if "folder" in globals():       # set by Part I in this session
     shutil.copytree(folder / "adapter", out_dir / "sft_adapter", dirs_exist_ok=True)
 else:                           # new session: take the most recent run
     saved = sorted(results_root.glob("*/sft_adapter/adapter_config.json"), key=lambda p: p.stat().st_mtime)
+    if not saved and Path("rurmohdl.zip").exists():         # the Part I result saved in the repo
+        sft_run = results_root / "rurmohdl"
+        shutil.unpack_archive("rurmohdl.zip", sft_run)
+        (sft_run / "adapter").rename(sft_run / "sft_adapter")
+        saved = [sft_run / "sft_adapter" / "adapter_config.json"]
     assert saved, f"no SFT adapter in {results_root}, run Part I first"
     out_dir = saved[-1].parent.parent
 sft_adapter = out_dir / "sft_adapter"
@@ -354,8 +341,15 @@ if ADD_SECURITY_DATA:
     dpo_train += [to_pair(make_prompt(row["question"]), row["chosen"], row["rejected"])
                   for row in security.select(range(4000 - len(dpo_train)))]
 
-dpo_train = Dataset.from_list(dpo_train).shuffle(seed=SEED)
-dpo_eval = Dataset.from_list(dpo_eval)
+
+def short_prompt(row):
+    # the lab's max_prompt_length: this TRL version has no such option, so longer prompts are dropped
+    ids = tokenizer.apply_chat_template(row["prompt"], add_generation_prompt=True, return_dict=False)
+    return len(ids) <= 512
+
+
+dpo_train = Dataset.from_list(dpo_train).filter(short_prompt).shuffle(seed=SEED)
+dpo_eval = Dataset.from_list(dpo_eval).filter(short_prompt)
 if QUICK:
     dpo_train, dpo_eval = dpo_train.select(range(40)), dpo_eval.select(range(8))
 print(f"raw {len(truthy)} | train {len(dpo_train)} | eval {len(dpo_eval)}")
@@ -363,10 +357,8 @@ print(json.dumps(dpo_train[0], indent=2)[:1500])
 
 # %% [markdown]
 # ## DPO training
-# The SFT adapter is loaded twice: `policy` is trained, `reference` stays frozen as $\pi_{ref}$.
-# Don't rename `policy` to `default`: the trainer doesn't restore an adapter with that name on resume.
-# Without `ref_adapter_name`, this TRL version turns the adapter off for the reference,
-# which would compare against base Qwen instead of the SFT model.
+# The SFT adapter is loaded as `default` and trained. `DPOTrainer` copies it to a frozen adapter
+# called `ref` before training, which serves as $\pi_{ref}$. Both names are fixed by this TRL version.
 
 
 # %%
@@ -384,28 +376,23 @@ def train_dpo(beta):
         print(f"beta {beta}: already trained")
         return
 
-    policy = PeftModel.from_pretrained(load_base(), str(sft_adapter), adapter_name="policy", is_trainable=True)
-    policy.load_adapter(str(sft_adapter), adapter_name="reference", is_trainable=False)
-    policy.set_adapter("policy")
+    policy = PeftModel.from_pretrained(load_base(), str(sft_adapter), is_trainable=True)
 
     dpo_args = DPOConfig(
         output_dir=str(run_dir),
         beta=beta,
-        model_adapter_name="policy",
-        ref_adapter_name="reference",
         per_device_train_batch_size=1,
         per_device_eval_batch_size=1,
         gradient_accumulation_steps=4,
         learning_rate=1e-5,
         num_train_epochs=3,
         max_steps=5 if QUICK else -1,
-        max_prompt_length=512,
         max_length=MAX_LENGTH,
         gradient_checkpointing=True,
         gradient_checkpointing_kwargs={"use_reentrant": False},
         optim="paged_adamw_8bit",
         lr_scheduler_type="cosine",
-        warmup_ratio=0.1,
+        warmup_steps=0.1,                 # below 1 means a fraction of all steps
         fp16=True,
         bf16=False,
         logging_steps=1 if QUICK else 10,
@@ -425,14 +412,14 @@ def train_dpo(beta):
         start = dpo_trainer.evaluate()
         assert abs(start["eval_loss"] - math.log(2)) < 0.01, "the reference is not the SFT model"
         assert abs(start["eval_rewards/chosen"]) / beta < 0.05, "the reference is not the SFT model"
-        # only the policy adapter may be trained
-        assert all(".policy." in n for n, p in policy.named_parameters() if p.requires_grad)
+        # only the policy may be trained, not the reference copy
+        assert all(".default." in n for n, p in policy.named_parameters() if p.requires_grad)
 
         last = get_last_checkpoint(str(run_dir)) if run_dir.exists() else None
         dpo_trainer.train(resume_from_checkpoint=last)        # None = start from scratch
         dpo_trainer.evaluate()
 
-        policy.save_pretrained(str(run_dir / "adapter"), selected_adapters=["policy"])
+        policy.save_pretrained(str(run_dir / "adapter"), selected_adapters=["default"])
         pd.DataFrame(dpo_trainer.state.log_history).to_csv(run_dir / "log.csv", index=False)
 
 
@@ -602,7 +589,7 @@ def judge(name, answers):
 # one copy of the base model, then swap the adapters on top of it
 model = PeftModel.from_pretrained(load_base(), str(sft_adapter), adapter_name="SFT")
 for beta in BETAS:
-    model.load_adapter(str(out_dir / f"beta_{beta}" / "adapter" / "policy"), adapter_name=f"beta_{str(beta).replace('.', '_')}")
+    model.load_adapter(str(out_dir / f"beta_{beta}" / "adapter"), adapter_name=f"beta_{str(beta).replace('.', '_')}")
 model.eval()
 
 task_prompts = [p for _, p, _ in TASKS]
