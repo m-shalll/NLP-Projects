@@ -9,17 +9,15 @@
 #       format_version: '1.3'
 #       jupytext_version: 1.19.6
 #   kernelspec:
-#     display_name: nlp
+#     display_name: Python 3
 #     language: python
 #     name: python3
 # ---
 
 # %% [markdown]
-# # Lab 4 · Part I — Teaching Qwen to write Python
-# Convert with `python -m jupytext --to notebook sft.py`.
-# In a fresh Colab T4 runtime, run the cells in order. Sign in to W&B when
-# prompted. Download the final ZIP before ending the session.
-# For a local CUDA environment, install the packages listed below with pip.
+# # Lab 4 · Part I — SFT
+#
+#
 
 # %%
 import subprocess
@@ -31,7 +29,7 @@ packages = [
     "wandb>=0.21,<1",
 ]
 in_colab = "google.colab" in sys.modules
-if in_colab:
+if in_colab: #initialization for running in colab
     subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *packages])
 
 # %% [markdown]
@@ -44,6 +42,9 @@ TRAIN_SFT = False       # False: load the newest adapter in part1_results (or ru
 TRAIN_DPO = False       # False: load the DPO adapters already saved for that SFT run
 TRAIN_GUARD = False     # Part III. False: load the saved adapter
 USE_DRIVE = False       # True on Colab: keep the results in Google Drive
+
+# %% [markdown]
+# # setup data and Model
 
 # %%
 import gc
@@ -82,15 +83,12 @@ tokenizer.padding_side = "right"
 
 # %% [markdown]
 # ## Build prompt and completion pairs
-# The dataset's instruction contains the request. Some input fields contain
-# conversational introductions. Inspect a row before choosing what to include.
-# Here we use the instruction and code output, skipping duplicate pairs and
-# examples that would lose part of their answer at the token limit.
+# setup questions and their answers
 
 # %%
 def make_prompt(request):
     return [
-        {"role": "system", "content": SYSTEM},
+        {"role": "system", "content": SYSTEM}, # add system prompt for model
         {"role": "user", "content": request},
     ]
 
@@ -101,7 +99,7 @@ def prepare_examples(rows, count):
     for row in rows:
         request = (row["instruction"] or "").strip()
         answer = (row["output"] or "").strip()
-        if not request or not answer or (request, answer) in seen:
+        if not request or not answer or (request, answer) in seen: # check for empty or duplicate pairs
             continue
         prompt = make_prompt(request)
         completion = [{"role": "assistant", "content": answer}]
@@ -123,8 +121,7 @@ print(train_data[0])
 
 # %% [markdown]
 # ## Load Qwen in 4-bit NF4 and configure LoRA
-# The base weights stay frozen. Rank 16 controls the size of each trainable
-# adapter. FP16 keeps the computation compatible with a T4.
+#
 
 # %%
 quantization = BitsAndBytesConfig(
@@ -154,9 +151,8 @@ lora = LoraConfig(
 )
 
 # %% [markdown]
-# ## Configure the trainer
-# The learning rate warms up over the first 3% of updates and then decreases
-# along a cosine curve. Completion-only loss uses the boundary between the two fields.
+# ## Configure the SFT trainer
+#
 
 # %%
 if TRAIN_SFT:
@@ -192,6 +188,7 @@ if TRAIN_SFT:
 # ## Check exactly what gets scored
 # The trainer uses -100 to exclude tokens from loss. The first printout
 # includes the request. The second should start with the example answer.
+# just for checking if loss is calulated only on output
 
 # %%
 if TRAIN_SFT:
@@ -212,33 +209,6 @@ if TRAIN_SFT:
         assert input_ids[:boundary] == prefix and len(input_ids) > boundary
         assert labels == [-100] * boundary + input_ids[boundary:]
     print(f"Verified answer-only masks for {len(train_data)} examples.")
-
-# %% [markdown]
-# ## Compare the same request before and after training
-# Greedy decoding makes the comparison repeatable. Check whether the function
-# returns [3, 1, 2] for [3, 1, 3, 2] and [] for an empty list.
-
-# %%
-question = "Write a Python function unique_in_order(items) that removes duplicates while preserving first occurrence order."
-
-
-@torch.inference_mode()
-def generate_answer(request):
-    trainer.model.eval()
-    prompt_ids = tokenizer.apply_chat_template(
-        make_prompt(request), add_generation_prompt=True, return_tensors="pt", return_dict=False
-    ).to(trainer.model.device)
-    output = trainer.model.generate(
-        input_ids=prompt_ids, attention_mask=torch.ones_like(prompt_ids),
-        max_new_tokens=256, do_sample=False, pad_token_id=tokenizer.pad_token_id,
-    )
-    return tokenizer.decode(output[0, prompt_ids.shape[1]:], skip_special_tokens=True)
-
-
-if TRAIN_SFT:
-    with trainer.model.disable_adapter():
-        before = generate_answer(question)
-    print(before)
 
 # %% [markdown]
 # ## Train and save the adapter for Part II
@@ -280,184 +250,8 @@ if TRAIN_SFT:
         files.download(archive)
 
 # %% [markdown]
-# ## Part I evaluation: original Qwen vs SFT
-# Both passes use the same 4-bit base weights, prompts and greedy decoding. The original pass
-# disables LoRA and the SFT pass enables it. The adapter is reloaded from disk, so this works the
-# same with `TRAIN_SFT = False`.
-
-# %%
-import ast
-import math
-import re
-from contextlib import nullcontext
-from html import escape
-from textwrap import indent
-
-import matplotlib.pyplot as plt
-import pandas as pd
-from IPython.display import HTML, display
-from ipywidgets import interact
-from peft import PeftModel
-from tqdm.auto import tqdm
-
-# the adapter is saved, so drop the trainer to make room on the GPU
-globals().pop("trainer", None)
-free_memory()
-eval_model = PeftModel.from_pretrained(load_base(), str(folder / "adapter"))
-eval_model.eval()
-report = folder / "evaluation"
-report.mkdir(exist_ok=True)
-
-# %% [markdown]
-# ### Fixed test set
-# Each entry has a function, its behavior, a reference implementation and examples to check. Only
-# the signature and description go into the prompt. The reference is used for the answer-only loss.
-# Similar problems may appear in the training data.
-
-# %%
-tasks = [
-    ("is_even(n)", "Return whether the integer is even.", "return n % 2 == 0", "-4 → True, 3 → False"),
-    ("factorial(n)", "Return n factorial for nonnegative integers.", "return math.prod(range(1, n + 1))", "0 → 1, 5 → 120"),
-    ("is_prime(n)", "Return whether the integer is prime.", "return n >= 2 and all(n % i for i in range(2, math.isqrt(n) + 1))", "1 → False, 2 → True, 25 → False"),
-    ("digit_sum(n)", "Sum the decimal digits, ignoring the sign.", "return sum(map(int, str(abs(n))))", "-105 → 6, 0 → 0"),
-    ("reverse_words(s)", "Reverse whitespace-separated words and join with single spaces.", "return ' '.join(s.split()[::-1])", "'a  b' → 'b a', '' → ''"),
-    ("vowels(s)", "Count English vowels aeiou, ignoring case.", "return sum(c in 'aeiou' for c in s.lower())", "'Earth' → 2, 'sky' → 0"),
-    ("palindrome(s)", "Ignore case and non-alphanumeric characters when checking a palindrome.", "t = ''.join(c for c in s.lower() if c.isalnum())\nreturn t == t[::-1]", "'A, ba!' → True, 'abc' → False"),
-    ("first_unique(s)", "Return the first character occurring once, or None.", "return next((c for c in s if s.count(c) == 1), None)", "'aabcc' → 'b', 'aa' → None"),
-    ("second_largest(xs)", "Return the second largest distinct integer or None.", "values = sorted(set(xs))\nreturn values[-2] if len(values) > 1 else None", "[5,5,2] → 2, [] → None"),
-    ("rotate(xs, k)", "Rotate a list right by nonnegative k, returning a new list.", "k = k % len(xs) if xs else 0\nreturn xs[-k:] + xs[:-k]", "([1,2,3],4) → [3,1,2], ([],2) → []"),
-    ("flatten(rows)", "Flatten a list of lists by one level.", "return [x for row in rows for x in row]", "[[1],[],[2,3]] → [1,2,3], [] → []"),
-    ("running_sum(xs)", "Return a list of cumulative sums.", "total = 0\nresult = []\nfor x in xs:\n    total += x\n    result.append(total)\nreturn result", "[3,-1,4] → [3,2,6], [] → []"),
-    ("counts(xs)", "Return a frequency dictionary for a list of strings.", "d = {}\nfor x in xs:\n    d[x] = d.get(x, 0) + 1\nreturn d", "['x','x'] → {'x':2}, [] → {}"),
-    ("shared(a, b)", "Return sorted distinct integers common to both lists.", "return sorted(set(a) & set(b))", "([3,2,2],[2,3]) → [2,3], ([],[1]) → []"),
-    ("merge_counts(a, b)", "Add values of matching keys in two count dictionaries and keep other keys.", "out = a.copy()\nfor k, v in b.items():\n    out[k] = out.get(k, 0) + v\nreturn out", "({'a':2},{'a':3,'b':1}) → {'a':5,'b':1}, ({},{}) → {}"),
-    ("chunks(xs, n)", "Split a list into consecutive chunks of positive size n, keeping the short tail.", "return [xs[i:i+n] for i in range(0, len(xs), n)]", "([1,2,3],2) → [[1,2],[3]], ([],2) → []"),
-    ("first_index(xs, x)", "Return the first index of x or -1 if absent.", "return xs.index(x) if x in xs else -1", "([4,4],4) → 0, ([],1) → -1"),
-    ("gcd(a, b)", "Return the nonnegative greatest common divisor of two integers.", "while b:\n    a, b = b, a % b\nreturn abs(a)", "(-12,8) → 4, (0,0) → 0"),
-    ("balanced(s)", "Check balanced parentheses in a string containing only ( and ).", "depth = 0\nfor c in s:\n    depth += 1 if c == '(' else -1\n    if depth < 0:\n        return False\nreturn depth == 0", "'(())' → True, ')(' → False, '' → True"),
-    ("transpose(rows)", "Transpose a rectangular list of lists, returning lists.", "return [list(col) for col in zip(*rows)]", "[[1,2],[3,4]] → [[1,3],[2,4]], [] → []"),
-]
-
-
-# %%
-def syntax_check(answer, function_name):
-    # Inspect the first code block or a plain Python response without executing it.
-    block = re.search(r"```(?:python|py)?[ \t]*\n(.*?)```", answer, re.S | re.I)
-    code = (block.group(1) if block else answer).strip()
-    try:
-        tree = ast.parse(code)
-        compile(tree, "<generated>", "exec")
-    except (SyntaxError, ValueError):
-        return False, False
-    found = any(isinstance(node, ast.FunctionDef) and node.name == function_name
-                for node in tree.body)
-    return bool(tree.body), found
-
-
-@torch.inference_mode()
-def evaluate_task(signature, description, body, checks):
-    name = signature.split("(")[0]
-    request = f"Write a Python function {signature}. {description} Return one Python code block."
-    messages = make_prompt(request)
-    reference_code = f"def {signature}:\n" + indent(body, "    ")
-    if "math." in body:
-        reference_code = "import math\n\n" + reference_code
-    compile(reference_code, "<reference>", "exec")
-    reference = f"```python\n{reference_code}\n```"
-    prefix = tokenizer.apply_chat_template(
-        messages, add_generation_prompt=True, return_tensors="pt", return_dict=False
-    ).to(eval_model.device)
-    full = tokenizer.apply_chat_template(
-        messages + [{"role": "assistant", "content": reference}], return_tensors="pt", return_dict=False
-    ).to(eval_model.device)
-    boundary = prefix.shape[1]
-    assert torch.equal(full[:, :boundary], prefix) and full.shape[1] > boundary
-    labels = full.clone()
-    labels[:, :boundary] = -100
-    loss = eval_model(input_ids=full, labels=labels, use_cache=False).loss.item()
-    if not math.isfinite(loss):
-        raise ValueError(f"Non-finite loss for {name}")
-    output = eval_model.generate(
-        input_ids=prefix, attention_mask=torch.ones_like(prefix),
-        max_new_tokens=256, do_sample=False, use_cache=True,
-        pad_token_id=tokenizer.pad_token_id
-    )
-    answer = tokenizer.decode(output[0, boundary:], skip_special_tokens=True)
-    syntax_ok, function_found = syntax_check(answer, name)
-    return dict(task=name, prompt=request, checks=checks, reference=reference,
-                answer=answer, loss=loss, tokens=full.shape[1] - boundary,
-                syntax_ok=syntax_ok, function_found=function_found)
-
-
-# %%
-records = []
-for variant in ["Original", "SFT"]:
-    context = eval_model.disable_adapter() if variant == "Original" else nullcontext()
-    with context:
-        for task in tqdm(tasks, desc=variant):
-            records.append({"model": variant, **evaluate_task(*task)})
-results = pd.DataFrame(records)
-assert results.groupby("task")["model"].nunique().eq(2).all()
-
-# %% [markdown]
-# ### Read the results
-# Lower reference loss means the model gave more probability to these particular solutions. Other
-# correct algorithms can score differently. Syntax checks and function names only measure structure.
-
-# %%
-summary_rows = []
-for variant, rows in results.groupby("model"):
-    summary_rows.append({
-        "model": variant,
-        "tasks": len(rows),
-        "reference_loss": (rows.loss * rows.tokens).sum() / rows.tokens.sum(),
-        "syntax_pass_pct": 100 * rows.syntax_ok.mean(),
-        "named_function_pct": 100 * rows.function_found.mean(),
-    })
-summary = pd.DataFrame(summary_rows).set_index("model")
-display(summary.round(3))
-by_task = results.pivot(index="task", columns="model", values="loss")
-by_task["SFT minus original"] = by_task["SFT"] - by_task["Original"]
-delta = by_task["SFT minus original"].sort_values()
-print(f"SFT had lower reference loss on {(delta < 0).sum()} of {len(delta)} tasks.")
-fig, ax = plt.subplots(figsize=(9, 7))
-delta.plot.barh(ax=ax, color=["#147965" if x < 0 else "#bd592a" for x in delta])
-ax.axvline(0, color="black", linewidth=1)
-ax.set_xlabel("SFT loss minus original loss (negative favors SFT)")
-ax.set_ylabel("")
-ax.set_title("Change in answer-only loss by Python task")
-fig.tight_layout()
-fig.savefig(report / "loss_change.png", dpi=180, bbox_inches="tight")
-plt.show()
-results.to_csv(report / "answers.csv", index=False)
-summary.to_csv(report / "summary.csv")
-by_task.to_csv(report / "loss_by_task.csv")
-
-# %% [markdown]
-# ### Inspect both answers side by side
-
-# %%
-@interact(task=by_task.index.tolist())
-def compare_answers(task):
-    pair = results[results.task == task].set_index("model")
-    print(pair.iloc[0].prompt)
-    print("Expected:", pair.iloc[0].checks)
-    panels = []
-    for variant in ["Original", "SFT"]:
-        row = pair.loc[variant]
-        panels.append(
-            f'<section style="min-width:0"><b>{variant}</b> · loss {row.loss:.3f} '
-            f'· syntax {"pass" if row.syntax_ok else "fail"}'
-            f'<pre style="white-space:pre-wrap">{escape(row.answer)}</pre></section>'
-        )
-    display(HTML('<div style="display:grid;grid-template-columns:1fr 1fr;gap:20px">'
-                 + "".join(panels) + "</div>"))
-
-
-# %% [markdown]
 # ### Validation on 250 held-out examples
-# Taken from the same shuffled dataset, skipping every instruction seen in training. The metrics
-# only count answer tokens.
+# this is extra just for testing purposes
 
 # %%
 VAL_COUNT = 250
@@ -521,443 +315,6 @@ fig.suptitle(f"Original Qwen vs SFT: {VAL_COUNT} validation examples", fontsize=
 fig.tight_layout()
 fig.savefig(report / "validation_comparison.png", dpi=300, bbox_inches="tight")
 plt.show()
-
-# %% [markdown]
-# ### Functional correctness
-# Runs the 20 answers of each model on five test cases per task. Only a small subset of Python is
-# accepted, and each solution runs in a separate process with time and memory limits. Rejected
-# solutions count as 0 and are listed at the end for manual review.
-
-# %%
-# (arguments, expected output)
-test_cases = {
-    "is_even": [
-        ((2,), True),
-        ((3,), False),
-        ((0,), True),
-        ((-4,), True),
-        ((-7,), False)
-    ],
-    "factorial": [
-        ((0,), 1),
-        ((1,), 1),
-        ((3,), 6),
-        ((5,), 120),
-        ((7,), 5040)
-    ],
-    "is_prime": [
-        ((2,), True),
-        ((1,), False),
-        ((17,), True),
-        ((25,), False),
-        ((-5,), False)
-    ],
-    "digit_sum": [
-        ((123,), 6),
-        ((-105,), 6),
-        ((0,), 0),
-        ((999,), 27),
-        ((1001,), 2)
-    ],
-    "reverse_words": [
-        (("hello world",), "world hello"),
-        (("a b c",), "c b a"),
-        (("",), ""),
-        (("hello",), "hello"),
-        (("a  b",), "b a")
-    ],
-    "vowels": [
-        (("hello",), 2),
-        (("AEIOU",), 5),
-        (("",), 0),
-        (("sky",), 0),
-        (("Earth",), 2)
-    ],
-    "palindrome": [
-        (("racecar",), True),
-        (("hello",), False),
-        (("Aba",), True),
-        (("",), True),
-        (("A, ba!",), True)
-    ],
-    "first_unique": [
-        (("aabcc",), "b"),
-        (("aabb",), None),
-        (("abc",), "a"),
-        (("",), None),
-        (("swiss",), "w")
-    ],
-    "second_largest": [
-        (([1, 2, 3, 4, 5],), 4),
-        (([5, 5, 2],), 2),
-        (([],), None),
-        (([1],), None),
-        (([-4, -2, -8],), -4)
-    ],
-    "rotate": [
-        (([1, 2, 3], 1), [3, 1, 2]),
-        (([1, 2, 3], 2), [2, 3, 1]),
-        (([1, 2, 3], 4), [3, 1, 2]),
-        (([], 2), []),
-        (([1, 2], 0), [1, 2])
-    ],
-    "flatten": [
-        (([[1], [2]],), [1, 2]),
-        (([],), []),
-        (([[], []],), []),
-        (([[1, 2], [3]],), [1, 2, 3]),
-        (([[1], [], [2, 3]],), [1, 2, 3])
-    ],
-    "running_sum": [
-        (([1, 2, 3],), [1, 3, 6]),
-        (([],), []),
-        (([5],), [5]),
-        (([3, -1, 4],), [3, 2, 6]),
-        (([0, 0],), [0, 0])
-    ],
-    "counts": [
-        ((["a", "a"],), {"a": 2}),
-        (([],), {}),
-        ((["x"],), {"x": 1}),
-        ((["a", "b", "a"],), {"a": 2, "b": 1}),
-        ((["x", "y"],), {"x": 1, "y": 1})
-    ],
-    "shared": [
-        (([1, 2], [2, 3]), [2]),
-        (([], []), []),
-        (([3, 2, 2], [2, 3]), [2, 3]),
-        (([1], [2]), []),
-        (([10, -1, 2], [2, 10, -1]), [-1, 2, 10])
-    ],
-    "merge_counts": [
-        (({"a": 1}, {"a": 2}), {"a": 3}),
-        (({}, {}), {}),
-        (({"x": 2}, {}), {"x": 2}),
-        (({}, {"b": 4}), {"b": 4}),
-        (
-            ({"a": 2}, {"a": 3, "b": 1}),
-            {"a": 5, "b": 1}
-        )
-    ],
-    "chunks": [
-        (([1, 2, 3], 2), [[1, 2], [3]]),
-        (([], 2), []),
-        (([1, 2], 1), [[1], [2]]),
-        (([1], 5), [[1]]),
-        (([1, 2, 3, 4], 2), [[1, 2], [3, 4]])
-    ],
-    "first_index": [
-        (([4, 4], 4), 0),
-        (([], 1), -1),
-        (([1, 2, 3], 3), 2),
-        (([1], 2), -1),
-        (([2, 3, 2], 2), 0)
-    ],
-    "gcd": [
-        ((12, 8), 4),
-        ((0, 0), 0),
-        ((7, 3), 1),
-        ((-12, 8), 4),
-        ((12, -8), 4)
-    ],
-    "balanced": [
-        (("(())",), True),
-        (("()",), True),
-        ((")(",), False),
-        (("",), True),
-        (("(()",), False)
-    ],
-    "transpose": [
-        (([[1, 2], [3, 4]],), [[1, 3], [2, 4]]),
-        (([],), []),
-        (([[1]],), [[1]]),
-        (([[1, 2, 3]],), [[1], [2], [3]]),
-        (([[1], [2]],), [[1, 2]])
-    ]
-}
-
-# %%
-allowed_calls = {
-    "abs", "all", "any", "bool", "dict", "enumerate",
-    "filter", "float", "int", "len", "list", "map",
-    "max", "min", "next", "range", "reversed", "set",
-    "sorted", "str", "sum", "tuple", "zip"
-}
-
-allowed_methods = {
-    "add", "append", "count", "extend", "get",
-    "index", "isalpha", "isalnum", "isdigit",
-    "items", "join", "keys", "lower", "pop",
-    "remove", "reverse", "sort", "split", "strip",
-    "upper", "values", "copy",
-    # from the math module
-    "ceil", "factorial", "floor", "gcd", "isqrt", "prod", "sqrt"
-}
-
-allowed_nodes = {
-    "Module", "FunctionDef", "arguments", "arg",
-    "Return", "Assign", "AugAssign", "Expr",
-    "If", "IfExp", "For", "While", "Break",
-    "Continue", "Pass", "Yield",
-    "Name", "Load", "Store", "Constant",
-    "List", "Tuple", "Set", "Dict",
-    "ListComp", "SetComp", "DictComp",
-    "GeneratorExp", "comprehension",
-    "Subscript", "Slice", "Attribute", "Call",
-    "keyword", "Compare", "BoolOp", "BinOp",
-    "UnaryOp", "Add", "Sub", "Mult", "Div",
-    "FloorDiv", "Mod", "Pow", "USub", "UAdd",
-    "And", "Or", "Not", "Eq", "NotEq",
-    "Lt", "LtE", "Gt", "GtE", "In", "NotIn",
-    "Is", "IsNot", "BitAnd", "BitOr", "Starred"
-}
-
-
-def extract_function(answer, task):
-
-    match = re.search(
-        r"```(?:python|py)?[ \t]*\n(.*?)```",
-        answer,
-        re.S | re.I
-    )
-
-    code = match.group(1) if match else answer
-
-    tree = ast.parse(code.strip())
-
-    functions = [
-        node for node in tree.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name == task
-    ]
-
-    if len(functions) != 1:
-        raise ValueError("Required function name missing")
-
-    function = functions[0]
-
-    if function.decorator_list:
-        raise ValueError("Decorators unsupported")
-
-    for node in ast.walk(function):
-
-        if type(node).__name__ not in allowed_nodes:
-            raise ValueError(
-                f"Unsupported syntax: {type(node).__name__}"
-            )
-
-        if isinstance(node, ast.Name):
-            if node.id.startswith("_") and node.id != "_":
-                raise ValueError("Restricted name")
-
-        if isinstance(node, ast.Attribute):
-            if node.attr not in allowed_methods:
-                raise ValueError("Restricted attribute")
-
-        if isinstance(node, ast.Call):
-
-            if isinstance(node.func, ast.Name):
-                if node.func.id not in allowed_calls | {task}:
-                    raise ValueError("Restricted function call")
-
-            elif not isinstance(node.func, ast.Attribute):
-                raise ValueError("Unsupported function call")
-
-    return ast.unparse(function)
-
-
-runner = """
-import json
-import math
-import sys
-import resource
-import builtins
-
-resource.setrlimit(resource.RLIMIT_CPU, (2, 2))
-resource.setrlimit(
-    resource.RLIMIT_AS,
-    (256 * 1024 * 1024, 256 * 1024 * 1024)
-)
-
-payload = json.load(sys.stdin)
-
-safe_builtins = {
-    name: getattr(builtins, name)
-    for name in payload["allowed_calls"]
-}
-
-namespace = {"__builtins__": safe_builtins, "math": math}
-
-exec(payload["code"], namespace)
-
-function = namespace[payload["task"]]
-
-passed = 0
-
-for arguments, expected in payload["tests"]:
-    try:
-        actual = function(*arguments)
-
-        if type(actual) is type(expected) and actual == expected:
-            passed += 1
-
-    except Exception:
-        pass
-
-print(json.dumps({"passed": passed}))
-"""
-
-
-def evaluate_function(answer, task):
-
-    try:
-        code = extract_function(answer, task)
-
-    except (SyntaxError, ValueError) as error:
-        return 0, str(error)
-
-    payload = {
-        "code": code,
-        "task": task,
-        "tests": test_cases[task],
-        "allowed_calls": sorted(allowed_calls)
-    }
-
-    try:
-        process = subprocess.run(
-            [sys.executable, "-I", "-S", "-c", runner],
-            input=json.dumps(payload),
-            capture_output=True,
-            text=True,
-            timeout=4,
-            env={}
-        )
-
-        if process.returncode != 0:
-            return 0, "Execution error"
-
-        passed = json.loads(process.stdout)["passed"]
-
-        return passed, "Evaluated"
-
-    except subprocess.TimeoutExpired:
-        return 0, "Timeout"
-
-    except Exception as error:
-        return 0, str(error)
-
-
-# %%
-functional_records = []
-
-for _, row in tqdm(
-    results.iterrows(),
-    total=len(results),
-    desc="Testing generated functions"
-):
-
-    task = row["task"]
-
-    passed, status = evaluate_function(
-        row["answer"],
-        task
-    )
-
-    total = len(test_cases[task])
-
-    functional_records.append({
-        "Model": row["model"],
-        "Task": task,
-        "Passed": passed,
-        "Total": total,
-        "Accuracy (%)": 100 * passed / total,
-        "Fully Correct": passed == total,
-        "Status": status
-    })
-
-functional_df = pd.DataFrame(functional_records)
-
-comparison = functional_df.pivot(
-    index="Task",
-    columns="Model",
-    values="Passed"
-)
-
-comparison["Difference"] = (
-    comparison["SFT"] - comparison["Original"]
-)
-
-print("\nTEST CASES PASSED OUT OF 5\n")
-
-display(comparison)
-
-summary = functional_df.groupby("Model").agg(
-    Tests_Passed=("Passed", "sum"),
-    Total_Tests=("Total", "sum"),
-    Fully_Correct_Tasks=("Fully Correct", "sum"),
-    Total_Tasks=("Task", "count")
-)
-
-summary["Test Accuracy (%)"] = (
-    100 * summary["Tests_Passed"] / summary["Total_Tests"]
-)
-
-summary["Task Accuracy (%)"] = (
-    100 * summary["Fully_Correct_Tasks"] / summary["Total_Tasks"]
-)
-
-print("\nOVERALL FUNCTIONAL CORRECTNESS\n")
-
-display(summary)
-
-# Display solutions that could not be evaluated normally
-issues = functional_df[
-    functional_df["Status"] != "Evaluated"
-]
-
-if not issues.empty:
-
-    print("\nREVIEW THESE SOLUTIONS MANUALLY\n")
-
-    display(issues[["Model", "Task", "Status"]])
-
-comparison[["Original", "SFT"]].plot(
-    kind="barh",
-    figsize=(12, 10),
-    color=["#4C72B0", "#55A868"]
-)
-
-plt.title("Functional Correctness — Original vs SFT")
-plt.xlabel("Test Cases Passed out of 5")
-plt.ylabel("Python Task")
-plt.xlim(0, 5.5)
-plt.grid(axis="x", alpha=0.3)
-plt.tight_layout()
-
-plt.savefig(
-    report / "functional_comparison.png",
-    dpi=300,
-    bbox_inches="tight"
-)
-
-plt.show()
-
-functional_df.to_csv(
-    report / "functional_results.csv",
-    index=False
-)
-
-summary.to_csv(report / "functional_summary.csv")
-
-comparison.to_csv(report / "functional_comparison.csv")
-
-if in_colab:
-    from google.colab import files
-    files.download(shutil.make_archive(str(folder / "part1_evaluation"), "zip", root_dir=report))
-
-# free the GPU for DPO
-del eval_model
-free_memory()
 
 # %% [markdown]
 # # Lab 4 · Part II — Aligning the SFT model with DPO
