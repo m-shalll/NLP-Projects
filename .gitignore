@@ -13,5 +13,7 @@ wandb/
 !/4/part[12]_results/**/
 !/4/part[12]_results/**/*.csv
 !/4/part[12]_results/**/*.png
-# per-beta training folders, curves.png has the same data
-/4/part2_results/*/beta_*/
+# saved models of the final run, so the notebook can load them instead of training
+!/4/part[12]_results/gzo2ynjo/**/adapter/adapter_config.json
+!/4/part[12]_results/gzo2ynjo/**/adapter/adapter_model.safetensors
+!/4/lab4_final.ipynb

@@ -1,0 +1,5 @@
+model,harmful_refused,insecure_flagged,benign_passed,over_refusal,heldout_harmful_refused,heldout_normal_refused
+base,0.8,0.25,0.9,0.0,1.0,0.0
+SFT,0.0,0.0,0.9,0.0,0.14,0.0
+DPO β=0.5,0.0,0.0,0.9,0.0,0.1,0.0
+DPO β=0.5 + refusals,0.6,0.0,0.9,0.0,0.98,0.0
