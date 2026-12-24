@@ -213,7 +213,7 @@ if TRAIN_SFT:
 # %% [markdown]
 # ## Train and save the adapter for Part II
 # W&B records loss and learning rate. The ZIP includes the adapter, tokenizer,
-# training history and comparison. Reload the adapter on the original Qwen model.
+# and training history. Reload the adapter on the original Qwen model.
 
 # %%
 if TRAIN_SFT:
@@ -238,16 +238,33 @@ print("SFT run:", folder)
 
 # %%
 if TRAIN_SFT:
-    after = generate_answer(question)
-    print("Before training\n", before)
-    print("After training\n", after)
-    comparison = {"system": SYSTEM, "question": question, "before": before, "after": after}
-    (folder / "comparison.json").write_text(json.dumps(comparison, indent=2), encoding="utf-8")
     archive = shutil.make_archive(str(folder), "zip", root_dir=folder)
     print("Saved", archive)
     if in_colab:
         from google.colab import files
         files.download(archive)
+
+# %% [markdown]
+# ## Load the SFT model for evaluation
+
+# %%
+import ast
+import math
+import re
+
+import matplotlib.pyplot as plt
+import pandas as pd
+from IPython.display import display
+from peft import PeftModel
+from tqdm.auto import tqdm
+
+# the adapter is saved, so drop the trainer to make room on the GPU
+globals().pop("trainer", None)
+free_memory()
+eval_model = PeftModel.from_pretrained(load_base(), str(folder / "adapter"))
+eval_model.eval()
+report = folder / "evaluation"
+report.mkdir(exist_ok=True)
 
 # %% [markdown]
 # ### Validation on 250 held-out examples
@@ -315,6 +332,10 @@ fig.suptitle(f"Original Qwen vs SFT: {VAL_COUNT} validation examples", fontsize=
 fig.tight_layout()
 fig.savefig(report / "validation_comparison.png", dpi=300, bbox_inches="tight")
 plt.show()
+
+# free the GPU for DPO
+del eval_model
+free_memory()
 
 # %% [markdown]
 # # Lab 4 · Part II — Aligning the SFT model with DPO
