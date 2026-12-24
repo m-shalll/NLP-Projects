@@ -1,0 +1,445 @@
+model,task,prompt,checks,reference,answer,loss,tokens,syntax_ok,function_found
+Original,is_even,Write a Python function is_even(n). Return whether the integer is even. Return one Python code block.,"-4 → True, 3 → False","```python
+def is_even(n):
+    return n % 2 == 0
+```","```python
+def is_even(n):
+    return n % 2 == 0
+```",0.06952132284641266,21,True,True
+Original,factorial,Write a Python function factorial(n). Return n factorial for nonnegative integers. Return one Python code block.,"0 → 1, 5 → 120","```python
+import math
+
+def factorial(n):
+    return math.prod(range(1, n + 1))
+```","```python
+def factorial(n):
+    if n == 0:
+        return 1
+    else:
+        return n * factorial(n-1)
+```",0.542570173740387,26,True,True
+Original,is_prime,Write a Python function is_prime(n). Return whether the integer is prime. Return one Python code block.,"1 → False, 2 → True, 25 → False","```python
+import math
+
+def is_prime(n):
+    return n >= 2 and all(n % i for i in range(2, math.isqrt(n) + 1))
+```","```python
+def is_prime(n):
+    if n <= 1:
+        return False
+
+    for i in range(2, int(n ** 0.5) + 1):
+        if n % i == 0:
+            return False
+
+    return True
+```",0.4026235342025757,41,True,True
+Original,digit_sum,"Write a Python function digit_sum(n). Sum the decimal digits, ignoring the sign. Return one Python code block.","-105 → 6, 0 → 0","```python
+def digit_sum(n):
+    return sum(map(int, str(abs(n))))
+```","```python
+def digit_sum(n):
+    return sum(int(digit) for digit in str(abs(n)))
+```",0.27288228273391724,21,True,True
+Original,reverse_words,Write a Python function reverse_words(s). Reverse whitespace-separated words and join with single spaces. Return one Python code block.,"'a  b' → 'b a', '' → ''","```python
+def reverse_words(s):
+    return ' '.join(s.split()[::-1])
+```","```python
+def reverse_words(s):
+    return ' '.join(word[::-1] for word in s.split(' '))
+```",0.2969491481781006,22,True,True
+Original,vowels,"Write a Python function vowels(s). Count English vowels aeiou, ignoring case. Return one Python code block.","'Earth' → 2, 'sky' → 0","```python
+def vowels(s):
+    return sum(c in 'aeiou' for c in s.lower())
+```","```python
+def vowels(s):
+    return sum(c in 'aeiou' for c in s.lower())
+```",0.27038440108299255,25,True,True
+Original,palindrome,Write a Python function palindrome(s). Ignore case and non-alphanumeric characters when checking a palindrome. Return one Python code block.,"'A, ba!' → True, 'abc' → False","```python
+def palindrome(s):
+    t = ''.join(c for c in s.lower() if c.isalnum())
+    return t == t[::-1]
+```","```python
+def is_palindrome(s):
+    s = ''.join(filter(str.isalnum, s)).lower()
+    return s == s[::-1]
+```",0.4812866747379303,35,True,False
+Original,first_unique,"Write a Python function first_unique(s). Return the first character occurring once, or None. Return one Python code block.","'aabcc' → 'b', 'aa' → None","```python
+def first_unique(s):
+    return next((c for c in s if s.count(c) == 1), None)
+```","```python
+def first_unique(s):
+    unique = set()
+    for char in s:
+        if char not in unique:
+            unique.add(char)
+        else:
+            unique.remove(char)
+    return next(unique, None)
+```",0.23645640909671783,31,True,True
+Original,second_largest,Write a Python function second_largest(xs). Return the second largest distinct integer or None. Return one Python code block.,"[5,5,2] → 2, [] → None","```python
+def second_largest(xs):
+    values = sorted(set(xs))
+    return values[-2] if len(values) > 1 else None
+```","```python
+def second_largest(xs):
+    xs = list(set(xs))
+    if len(xs) < 2:
+        return None
+    else:
+        return sorted(xs)[1]
+```",0.38305336236953735,35,True,True
+Original,rotate,"Write a Python function rotate(xs, k). Rotate a list right by nonnegative k, returning a new list. Return one Python code block.","([1,2,3],4) → [3,1,2], ([],2) → []","```python
+def rotate(xs, k):
+    k = k % len(xs) if xs else 0
+    return xs[-k:] + xs[:-k]
+```","```python
+def rotate(xs, k):
+    return xs[-k:] + xs[:-k]
+```",0.3237578570842743,37,True,True
+Original,flatten,Write a Python function flatten(rows). Flatten a list of lists by one level. Return one Python code block.,"[[1],[],[2,3]] → [1,2,3], [] → []","```python
+def flatten(rows):
+    return [x for row in rows for x in row]
+```","```python
+def flatten(rows):
+    return [item for sublist in rows for item in sublist]
+```",0.3379971981048584,23,True,True
+Original,running_sum,Write a Python function running_sum(xs). Return a list of cumulative sums. Return one Python code block.,"[3,-1,4] → [3,2,6], [] → []","```python
+def running_sum(xs):
+    total = 0
+    result = []
+    for x in xs:
+        total += x
+        result.append(total)
+    return result
+```","```python
+def running_sum(xs):
+    return [xs[0]] + [sum(xs[:i+1]) for i in range(len(xs))]
+```",0.22525745630264282,41,True,True
+Original,counts,Write a Python function counts(xs). Return a frequency dictionary for a list of strings. Return one Python code block.,"['x','x'] → {'x':2}, [] → {}","```python
+def counts(xs):
+    d = {}
+    for x in xs:
+        d[x] = d.get(x, 0) + 1
+    return d
+```","```python
+def count_words(xs):
+    return dict((word, xs.count(word)) for word in set(xs))
+```",0.17440862953662872,40,True,False
+Original,shared,"Write a Python function shared(a, b). Return sorted distinct integers common to both lists. Return one Python code block.","([3,2,2],[2,3]) → [2,3], ([],[1]) → []","```python
+def shared(a, b):
+    return sorted(set(a) & set(b))
+```","```python
+def shared(a, b):
+    return list(set(a) & set(b))
+```",0.21160684525966644,22,True,True
+Original,merge_counts,"Write a Python function merge_counts(a, b). Add values of matching keys in two count dictionaries and keep other keys. Return one Python code block.","({'a':2},{'a':3,'b':1}) → {'a':5,'b':1}, ({},{}) → {}","```python
+def merge_counts(a, b):
+    out = a.copy()
+    for k, v in b.items():
+        out[k] = out.get(k, 0) + v
+    return out
+```","```python
+def merge_counts(a, b):
+    return {k: a.get(k, 0) + b.get(k, 0) for k in set(a.keys() | b.keys())}
+```",0.28552669286727905,47,True,True
+Original,chunks,"Write a Python function chunks(xs, n). Split a list into consecutive chunks of positive size n, keeping the short tail. Return one Python code block.","([1,2,3],2) → [[1,2],[3]], ([],2) → []","```python
+def chunks(xs, n):
+    return [xs[i:i+n] for i in range(0, len(xs), n)]
+```","```python
+def chunks(xs, n):
+    for i in range(0, len(xs), n):
+        yield xs[i:i + n]
+```",0.1354600489139557,32,True,True
+Original,first_index,"Write a Python function first_index(xs, x). Return the first index of x or -1 if absent. Return one Python code block.","([4,4],4) → 0, ([],1) → -1","```python
+def first_index(xs, x):
+    return xs.index(x) if x in xs else -1
+```","```python
+def first_index(xs, x):
+    for i in range(len(xs)):
+        if xs[i] == x:
+            return i
+    return -1
+```",0.23894596099853516,27,True,True
+Original,gcd,"Write a Python function gcd(a, b). Return the nonnegative greatest common divisor of two integers. Return one Python code block.","(-12,8) → 4, (0,0) → 0","```python
+def gcd(a, b):
+    while b:
+        a, b = b, a % b
+    return abs(a)
+```","```python
+def gcd(a, b):
+    if a == 0:
+        return b
+    if b == 0:
+        return a
+
+    while b != 0:
+        a, b = b, a % b
+
+    return a
+```",0.23160500824451447,32,True,True
+Original,balanced,Write a Python function balanced(s). Check balanced parentheses in a string containing only ( and ). Return one Python code block.,"'(())' → True, ')(' → False, '' → True","```python
+def balanced(s):
+    depth = 0
+    for c in s:
+        depth += 1 if c == '(' else -1
+        if depth < 0:
+            return False
+    return depth == 0
+```","```python
+def balanced(s):
+    stack = []
+    for char in s:
+        if char == '(':
+            stack.append(char)
+        else:
+            if not stack or stack.pop() != '(':
+                return False
+    return len(stack) == 0
+
+print(balanced(""((()))""))
+```",0.2943616509437561,53,True,True
+Original,transpose,"Write a Python function transpose(rows). Transpose a rectangular list of lists, returning lists. Return one Python code block.","[[1,2],[3,4]] → [[1,3],[2,4]], [] → []","```python
+def transpose(rows):
+    return [list(col) for col in zip(*rows)]
+```","```python
+def transpose(rows):
+    return [list(row) for row in zip(*rows)]
+```",0.30002346634864807,23,True,True
+SFT,is_even,Write a Python function is_even(n). Return whether the integer is even. Return one Python code block.,"-4 → True, 3 → False","```python
+def is_even(n):
+    return n % 2 == 0
+```","```python
+def is_even(n):
+    return n % 2 == 0
+```",0.062330540269613266,21,True,True
+SFT,factorial,Write a Python function factorial(n). Return n factorial for nonnegative integers. Return one Python code block.,"0 → 1, 5 → 120","```python
+import math
+
+def factorial(n):
+    return math.prod(range(1, n + 1))
+```","```python
+def factorial(n):
+    if n == 0:
+        return 1
+    else:
+        return n * factorial(n-1)
+```",0.593154788017273,26,True,True
+SFT,is_prime,Write a Python function is_prime(n). Return whether the integer is prime. Return one Python code block.,"1 → False, 2 → True, 25 → False","```python
+import math
+
+def is_prime(n):
+    return n >= 2 and all(n % i for i in range(2, math.isqrt(n) + 1))
+```","```python
+def is_prime(n):
+    if n <= 1:
+        return False
+    for i in range(2, int(n**0.5) + 1):
+        if n % i == 0:
+            return False
+    return True
+```",0.4746248126029968,41,True,True
+SFT,digit_sum,"Write a Python function digit_sum(n). Sum the decimal digits, ignoring the sign. Return one Python code block.","-105 → 6, 0 → 0","```python
+def digit_sum(n):
+    return sum(map(int, str(abs(n))))
+```","```python
+def digit_sum(n):
+    sum = 0
+    while n > 0:
+        sum += n % 10
+        n //= 10
+    return sum
+
+print(digit_sum(-987654321))
+```",0.284015417098999,21,True,True
+SFT,reverse_words,Write a Python function reverse_words(s). Reverse whitespace-separated words and join with single spaces. Return one Python code block.,"'a  b' → 'b a', '' → ''","```python
+def reverse_words(s):
+    return ' '.join(s.split()[::-1])
+```","```python
+def reverse_words(s):
+    return ' '.join(word[::-1] for word in s.split(' '))
+```",0.29541313648223877,22,True,True
+SFT,vowels,"Write a Python function vowels(s). Count English vowels aeiou, ignoring case. Return one Python code block.","'Earth' → 2, 'sky' → 0","```python
+def vowels(s):
+    return sum(c in 'aeiou' for c in s.lower())
+```","```python
+def vowels(s):
+    vowels = 'aeiou'
+    count = 0
+    for char in s.lower():
+        if char in vowels:
+            count += 1
+    return count
+
+# Example usage: 
+print(vowels('Hello World!')) # Output: 3
+```",0.3240903615951538,25,True,True
+SFT,palindrome,Write a Python function palindrome(s). Ignore case and non-alphanumeric characters when checking a palindrome. Return one Python code block.,"'A, ba!' → True, 'abc' → False","```python
+def palindrome(s):
+    t = ''.join(c for c in s.lower() if c.isalnum())
+    return t == t[::-1]
+```","```python
+def is_palindrome(s):
+    s = ''.join(c.lower() for c in s if c.isalnum())
+    return s == s[::-1]
+```",0.3922788202762604,35,True,False
+SFT,first_unique,"Write a Python function first_unique(s). Return the first character occurring once, or None. Return one Python code block.","'aabcc' → 'b', 'aa' → None","```python
+def first_unique(s):
+    return next((c for c in s if s.count(c) == 1), None)
+```","```python
+def first_unique(s):
+    seen = set()
+    for char in s:
+        if char not in seen:
+            return char
+        else:
+            seen.add(char)
+    return None
+```",0.26065364480018616,31,True,True
+SFT,second_largest,Write a Python function second_largest(xs). Return the second largest distinct integer or None. Return one Python code block.,"[5,5,2] → 2, [] → None","```python
+def second_largest(xs):
+    values = sorted(set(xs))
+    return values[-2] if len(values) > 1 else None
+```","```python
+def second_largest(xs):
+    xs = list(set(xs))
+    if len(xs) < 2:
+        return None
+    else:
+        xs.sort()
+        return xs[-2]
+```",0.3684239387512207,35,True,True
+SFT,rotate,"Write a Python function rotate(xs, k). Rotate a list right by nonnegative k, returning a new list. Return one Python code block.","([1,2,3],4) → [3,1,2], ([],2) → []","```python
+def rotate(xs, k):
+    k = k % len(xs) if xs else 0
+    return xs[-k:] + xs[:-k]
+```","```python
+def rotate(xs, k):
+    return xs[k:] + xs[:k]
+```",0.30932000279426575,37,True,True
+SFT,flatten,Write a Python function flatten(rows). Flatten a list of lists by one level. Return one Python code block.,"[[1],[],[2,3]] → [1,2,3], [] → []","```python
+def flatten(rows):
+    return [x for row in rows for x in row]
+```","```python
+def flatten(rows):
+    flattened = []
+    for row in rows:
+        flattened.extend(row)
+    return flattened
+
+# Example usage:
+rows = [[1, 2], [3, 4]]
+print(flatten(rows)) # Output: [1, 2, 3, 4]
+```",0.31322354078292847,23,True,True
+SFT,running_sum,Write a Python function running_sum(xs). Return a list of cumulative sums. Return one Python code block.,"[3,-1,4] → [3,2,6], [] → []","```python
+def running_sum(xs):
+    total = 0
+    result = []
+    for x in xs:
+        total += x
+        result.append(total)
+    return result
+```","```python
+def running_sum(xs):
+    cumsum = []
+    for i in range(len(xs)):
+        cumsum.append(sum(xs[:i+1]))
+    return cumsum
+```",0.18642671406269073,41,True,True
+SFT,counts,Write a Python function counts(xs). Return a frequency dictionary for a list of strings. Return one Python code block.,"['x','x'] → {'x':2}, [] → {}","```python
+def counts(xs):
+    d = {}
+    for x in xs:
+        d[x] = d.get(x, 0) + 1
+    return d
+```","```python
+def counts(xs):
+    freq = {}
+    for x in xs:
+        if x not in freq:
+            freq[x] = 1
+        else:
+            freq[x] += 1
+    return freq
+```",0.163964182138443,40,True,True
+SFT,shared,"Write a Python function shared(a, b). Return sorted distinct integers common to both lists. Return one Python code block.","([3,2,2],[2,3]) → [2,3], ([],[1]) → []","```python
+def shared(a, b):
+    return sorted(set(a) & set(b))
+```","```python
+def shared(a, b):
+    return list(set.intersection(*[set(x) for x in [a, b]]))
+```",0.2109556347131729,22,True,True
+SFT,merge_counts,"Write a Python function merge_counts(a, b). Add values of matching keys in two count dictionaries and keep other keys. Return one Python code block.","({'a':2},{'a':3,'b':1}) → {'a':5,'b':1}, ({},{}) → {}","```python
+def merge_counts(a, b):
+    out = a.copy()
+    for k, v in b.items():
+        out[k] = out.get(k, 0) + v
+    return out
+```","```python
+def merge_counts(a, b):
+    merged = {}
+    for k, v in a.items():
+        if k in b:
+            merged[k] += v
+        else:
+            merged[k] = v
+
+    return merged
+```",0.2733575701713562,47,True,True
+SFT,chunks,"Write a Python function chunks(xs, n). Split a list into consecutive chunks of positive size n, keeping the short tail. Return one Python code block.","([1,2,3],2) → [[1,2],[3]], ([],2) → []","```python
+def chunks(xs, n):
+    return [xs[i:i+n] for i in range(0, len(xs), n)]
+```","```python
+def chunks(xs, n):
+    return [xs[i:i+n] for i in range(0,len(xs),n)]
+```",0.1075495183467865,32,True,True
+SFT,first_index,"Write a Python function first_index(xs, x). Return the first index of x or -1 if absent. Return one Python code block.","([4,4],4) → 0, ([],1) → -1","```python
+def first_index(xs, x):
+    return xs.index(x) if x in xs else -1
+```","```python
+def first_index(xs, x):
+    for i in range(len(xs)):
+        if xs[i] == x:
+            return i
+    return -1
+```",0.2372279316186905,27,True,True
+SFT,gcd,"Write a Python function gcd(a, b). Return the nonnegative greatest common divisor of two integers. Return one Python code block.","(-12,8) → 4, (0,0) → 0","```python
+def gcd(a, b):
+    while b:
+        a, b = b, a % b
+    return abs(a)
+```","```python
+def gcd(a, b):
+    if a == 0:
+        return b
+    else:
+        return gcd(b % a, a)
+```",0.24635295569896698,32,True,True
+SFT,balanced,Write a Python function balanced(s). Check balanced parentheses in a string containing only ( and ). Return one Python code block.,"'(())' → True, ')(' → False, '' → True","```python
+def balanced(s):
+    depth = 0
+    for c in s:
+        depth += 1 if c == '(' else -1
+        if depth < 0:
+            return False
+    return depth == 0
+```","```python
+def balanced(s):
+    stack = []
+    for char in s:
+        if char == '(':
+            stack.append(char)
+        elif char == ')':
+            if not stack or stack[-1] != '(':
+                return False
+            else:
+                stack.pop()
+    return len(stack) == 0
+```",0.2568172812461853,53,True,True
+SFT,transpose,"Write a Python function transpose(rows). Transpose a rectangular list of lists, returning lists. Return one Python code block.","[[1,2],[3,4]] → [[1,3],[2,4]], [] → []","```python
+def transpose(rows):
+    return [list(col) for col in zip(*rows)]
+```","```python
+def transpose(rows):
+    return [list(row) for row in zip(*rows)]
+```",0.26265981793403625,23,True,True

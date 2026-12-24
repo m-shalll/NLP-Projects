@@ -5,12 +5,13 @@ models/
 
 # lab 4 training output
 wandb/
-/4/part1_checkpoints/
-/4/part1_results/
+/4/part1_checkpoints*/
 /4/part2_export/
 /4/part2_quick/
 # keep only the result tables and plots
-/4/part2_results/**
-!/4/part2_results/**/
-!/4/part2_results/**/*.csv
-!/4/part2_results/**/*.png
+/4/part[12]_results/**
+!/4/part[12]_results/**/
+!/4/part[12]_results/**/*.csv
+!/4/part[12]_results/**/*.png
+# per-beta training folders, curves.png has the same data
+/4/part2_results/*/beta_*/

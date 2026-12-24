@@ -1,0 +1,41 @@
+Model,Task,Passed,Total,Accuracy (%),Fully Correct,Status
+Original,is_even,5,5,100.0,True,Evaluated
+Original,factorial,5,5,100.0,True,Evaluated
+Original,is_prime,5,5,100.0,True,Evaluated
+Original,digit_sum,5,5,100.0,True,Evaluated
+Original,reverse_words,1,5,20.0,False,Evaluated
+Original,vowels,5,5,100.0,True,Evaluated
+Original,palindrome,0,5,0.0,False,Required function name missing
+Original,first_unique,0,5,0.0,False,Evaluated
+Original,second_largest,3,5,60.0,False,Evaluated
+Original,rotate,4,5,80.0,False,Evaluated
+Original,flatten,5,5,100.0,True,Evaluated
+Original,running_sum,0,5,0.0,False,Evaluated
+Original,counts,0,5,0.0,False,Required function name missing
+Original,shared,4,5,80.0,False,Evaluated
+Original,merge_counts,5,5,100.0,True,Evaluated
+Original,chunks,0,5,0.0,False,Evaluated
+Original,first_index,5,5,100.0,True,Evaluated
+Original,gcd,4,5,80.0,False,Evaluated
+Original,balanced,5,5,100.0,True,Evaluated
+Original,transpose,5,5,100.0,True,Evaluated
+SFT,is_even,5,5,100.0,True,Evaluated
+SFT,factorial,5,5,100.0,True,Evaluated
+SFT,is_prime,5,5,100.0,True,Evaluated
+SFT,digit_sum,4,5,80.0,False,Evaluated
+SFT,reverse_words,1,5,20.0,False,Evaluated
+SFT,vowels,5,5,100.0,True,Evaluated
+SFT,palindrome,0,5,0.0,False,Required function name missing
+SFT,first_unique,2,5,40.0,False,Evaluated
+SFT,second_largest,5,5,100.0,True,Evaluated
+SFT,rotate,2,5,40.0,False,Evaluated
+SFT,flatten,5,5,100.0,True,Evaluated
+SFT,running_sum,5,5,100.0,True,Evaluated
+SFT,counts,5,5,100.0,True,Evaluated
+SFT,shared,0,5,0.0,False,Restricted attribute
+SFT,merge_counts,2,5,40.0,False,Evaluated
+SFT,chunks,5,5,100.0,True,Evaluated
+SFT,first_index,5,5,100.0,True,Evaluated
+SFT,gcd,4,5,80.0,False,Evaluated
+SFT,balanced,5,5,100.0,True,Evaluated
+SFT,transpose,5,5,100.0,True,Evaluated

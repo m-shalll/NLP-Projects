@@ -1,0 +1,3 @@
+Model,Tests_Passed,Total_Tests,Fully_Correct_Tasks,Total_Tasks,Test Accuracy (%),Task Accuracy (%)
+Original,66,100,10,20,66.0,50.0
+SFT,75,100,12,20,75.0,60.0
